@@ -27,7 +27,7 @@ Commands:
   remove     Remove one service by name, then validate and reload GOST.
   restart    Restart gost.service.
   status     Show the gost.service status.
-  update     Install the latest official GOST package without changing config.
+  update     Install the official GOST package only when a newer release exists.
 
 Configuration:
   /etc/gost/gost.yml
@@ -186,7 +186,7 @@ diagnose_gost() {
 }
 
 update_gost() (
-    local architecture version asset temp_dir expected_sha actual_sha package_name package_architecture
+    local architecture version installed_version asset temp_dir expected_sha actual_sha package_name package_architecture
     local old_active=no config_file="$GOST_CONFIG_FILE" config_present=no
     require_root || return 1
     require_tools || return 1
@@ -211,6 +211,14 @@ update_gost() (
     }
     version=$(sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$temp_dir/release.json" | head -n1)
     [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'ERROR: invalid GOST release tag.\n' >&2; return 1; }
+    installed_version=''
+    if command -v gost >/dev/null 2>&1; then
+        installed_version=$(gost -V 2>/dev/null | sed -nE 's/^gost[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)
+    fi
+    if [[ -n "$installed_version" ]] && dpkg --compare-versions "$installed_version" ge "${version#v}"; then
+        printf 'GOST is already up to date (%s).\n' "$installed_version"
+        return 0
+    fi
     asset="gost_${version#v}_linux_${architecture}.deb"
     curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
         "https://github.com/go-gost/gost/releases/download/$version/$asset" -o "$temp_dir/gost.deb" || {
