@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.6.2'
+readonly DEBIANKIT_VERSION='1.6.4'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -80,10 +80,10 @@ show_menu() {
         '06. Install Komari Agent (Non-Root)' \
         '07. Install Node.js (Official Binary)' \
         '08. Install Go (Official Binary)' \
-        '09. Reinstall OS' \
-        '10. Install GOST' \
+        '09. Install GOST' \
         '' \
-        '00. Exit'
+        '00. Reinstall OS' \
+        'q. Exit'
     printf '%b\n' "${BLUE}======================================${NC}"
     printf '%b\n' "${YELLOW}Tip: Type 'reset' to reset initialization${NC}"
 }
@@ -105,7 +105,7 @@ Debian actions: sources, user, bbr, docker, telegraf, komari, nodejs, go, gost,
                 reset-init
 Reinstall presets: debian13, windows10-iot-ltsc
 Run bash debiankit.sh reinstall --help for reinstallation options.
-Menu option 09 opens Reinstall OS: choose a system, cancel pending installation,
+Menu option 00 opens Reinstall OS: choose a system, cancel pending installation,
 or return to the main menu.
 Menu option 10 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
 Use gost.sh afterward for service management; DebianKit does not manage GOST services.
@@ -194,8 +194,8 @@ dispatch_choice() {
         06) run_module debian komari ;;
         07) run_module debian nodejs ;;
         08) run_module debian go ;;
-        09) reinstall_menu ;;
-        10) run_module debian gost ;;
+        00) reinstall_menu ;;
+        09) run_module debian gost ;;
         reset) run_module debian reset-init ;;
         *) log ERROR 'Invalid option. Select a listed number.'; return 1 ;;
     esac
@@ -231,11 +231,11 @@ main() {
     while true; do
         show_menu
         printf '\n'
-        if ! read -r -p 'Select option [00-10]: ' choice; then
+        if ! read -r -p 'Select option [00-09/q]: ' choice; then
             entry_error 'Interactive input is unavailable. Download the project or use the documented bash -c command.'
             return 1
         fi
-        if [[ "$choice" == 00 ]]; then
+        if [[ "$choice" =~ ^[Qq]$ ]]; then
             log INFO 'Exiting DebianKit. Goodbye!'
             return 0
         fi
@@ -243,7 +243,7 @@ main() {
             log WARN 'The selected action did not complete. Review its output before continuing.'
         fi
         [[ "$DEBIANKIT_REBOOT_REQUESTED" != yes ]] || return 0
-        if [[ "$choice" != 09 ]]; then pause || return 0; fi
+        if [[ "$choice" != 00 ]]; then pause || return 0; fi
     done
 }
 

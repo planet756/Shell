@@ -2260,7 +2260,7 @@ install_komari_agent() {
 
 install_gost_socks5() (
     local architecture asset asset_url expected_sha actual_sha version package package_name package_architecture
-    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file
+    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file manager_changed=no
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log ERROR 'Root privileges are required.'
@@ -2289,6 +2289,7 @@ install_gost_socks5() (
             log ERROR "Failed to install the GOST management command at $manager_target."
             return 1
         }
+        manager_changed=yes
     }
     install -d -m 0755 "$(dirname -- "$config_file")" || {
         log ERROR 'Failed to create the GOST configuration directory.'
@@ -2425,7 +2426,12 @@ install_gost_socks5() (
         systemctl stop gost >/dev/null 2>&1 || true
         [[ "$old_enabled" == yes ]] || systemctl disable gost >/dev/null 2>&1 || true
     fi
-    log SUCCESS 'GOST package and manager are installed or updated.'
+    if [[ "$manager_changed" == yes ]]; then
+        log SUCCESS "Updated GOST manager script at $manager_target."
+    else
+        log INFO "GOST manager script is already current at $manager_target."
+    fi
+    log SUCCESS 'GOST package is installed or updated.'
     log INFO 'Configure SOCKS5 with: sudo gost.sh add'
 )
 

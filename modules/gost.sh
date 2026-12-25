@@ -33,7 +33,7 @@ Usage:
 
 Commands:
   help       Show this help message.
-  list       Show configured SOCKS5 services and UDP status.
+  list       Show configured SOCKS5 services, credentials and UDP status.
   add        Start the interactive wizard for a new SOCKS5 service.
   remove     Remove one service by name, then validate and reload GOST.
   start      Start gost.service.
@@ -55,7 +55,8 @@ Configuration:
   The service is managed by systemd as gost.service.
 
 Notes:
-  All service and configuration commands require root privileges.
+  All service and configuration commands require root privileges. The list
+  command displays passwords and is intentionally root-only.
   UDP relay is disabled by default and requires UDP to be allowed by the VPS
   provider and firewall. Configuration changes are backed up and rolled back
   if the service cannot restart successfully.
@@ -244,6 +245,7 @@ update_gost() (
 )
 
 list_services() {
+    require_root || return 1
     require_config || return 1
     command -v python3 >/dev/null 2>&1 || { printf 'ERROR: python3 is required.\n' >&2; return 1; }
     python3 - "$GOST_CONFIG_FILE" <<'PY'
@@ -268,18 +270,26 @@ for offset, start in enumerate(starts):
     end = starts[offset + 1] if offset + 1 < len(starts) else region_end
     blocks.append("".join(lines[start:end]))
 found = False
-print("NAME\tPORT\tUSERNAME\tUDP")
+rows = []
 for block in blocks:
     name = re.search(r"(?m)^- name:\s*([A-Za-z0-9_.-]+)\s*$", block)
     if not name:
         continue
     port = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
     user = re.search(r"(?m)^\s+username:\s*['\"]?([^'\"\s]+)['\"]?\s*$", block)
+    password = re.search(r"(?m)^\s+password:\s*['\"]?([^'\"\s]+)['\"]?\s*$", block)
     udp = bool(re.search(r"(?m)^\s+udp:\s*true\s*$", block, re.I))
-    print(f"{name.group(1)}\t{port.group(1) if port else '-'}\t{user.group(1) if user else '-'}\t{'yes' if udp else 'no'}")
+    rows.append((name.group(1), port.group(1) if port else '-', user.group(1) if user else '-', password.group(1) if password else '-', 'yes' if udp else 'no'))
     found = True
 if not found:
     print("(no managed SOCKS5 services)")
+else:
+    headers = ("NAME", "PORT", "USERNAME", "PASSWORD", "UDP")
+    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
+    print("  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))))
+    print("  ".join("-" * widths[i] for i in range(len(headers))))
+    for row in rows:
+        print("  ".join(row[i].ljust(widths[i]) for i in range(len(row))))
 PY
 }
 

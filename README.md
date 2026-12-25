@@ -25,9 +25,9 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/mai
 06. Install Komari Agent (Non-Root)
 07. Install Node.js (Official Binary)
 08. Install Go (Official Binary)
-09. Reinstall OS
-10. Install GOST
-00. Exit
+09. Install GOST
+00. Reinstall OS
+q. Exit
 ```
 
 Supported Debian versions are 11, 12 and 13. Actions require root privileges.
@@ -63,7 +63,7 @@ sudo gost.sh update
 
 `add` is interactive. It asks for the service name, port, username, UDP relay and password. Leave the username or password empty to generate random values. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
 
-`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `10. Install GOST`.
+`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `09. Install GOST`.
 
 ## Reinstall OS
 
