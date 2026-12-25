@@ -1,1 +1,48 @@
+# Local-only project instructions and test fixtures
+/AGENTS.md
 /tests/
+
+# Python test and bytecode artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environments and dependency directories
+.venv/
+venv/
+ENV/
+env/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.local
+*.secret
+*.token
+*.pem
+*.key
+
+# Logs, temporary files and editor backups
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Local Codex, agent and cloud-tool state
+/.agents/
+/.aws/
+/.codex/

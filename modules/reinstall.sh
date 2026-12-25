@@ -502,11 +502,7 @@ detect_network() {
     NIC=$(awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}' <<< "$route")
     [[ -n "$NIC" && -r "/sys/class/net/$NIC/address" ]] || fail 'No usable IPv4 interface found.'
     [[ -e "/sys/class/net/$NIC/device" ]] || fail 'Bridge, bond, tunnel and VLAN interfaces are not implemented.'
-    local interface physical_count=0
-    for interface in /sys/class/net/*; do
-        [[ ! -e "$interface/device" ]] || physical_count=$((physical_count + 1))
-    done
-    (( physical_count == 1 )) || fail 'Multiple physical network adapters are not implemented in this version.'
+    # Select the adapter used by the default route. Other physical adapters remain untouched.
     MAC=$(cat "/sys/class/net/$NIC/address")
     [[ "$MAC" =~ ^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$ ]] || fail 'Cannot determine the target network adapter MAC address.'
     MAC="${MAC,,}"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 
 # DebianKit - Single entrypoint for setup and OS reinstallation.
-# Version: 1.5.0
+# Version: 1.6.0
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
+readonly DEBIANKIT_VERSION='1.6.0'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -43,7 +44,7 @@ prepare_project() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     mkdir -p "$directory/lib" "$directory/modules" || return 1
-    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh; do
+    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh modules/gost.sh; do
         if ! curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 \
             --max-time 120 --retry 2 "$DEBIANKIT_BASE_URL/$asset" -o "$directory/$asset"; then
             entry_error 'Failed to download project files; no project module was executed.'
@@ -68,7 +69,7 @@ load_common() {
 show_menu() {
     if [[ -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]]; then clear; fi
     printf '%b\n' "${BLUE}======================================${NC}"
-    printf '%b\n' "${GREEN}        DebianKit v1.4.0${NC}"
+    printf '%b\n' "${GREEN}        DebianKit v${DEBIANKIT_VERSION}${NC}"
     printf '%b\n' "${BLUE}======================================${NC}"
     printf '%s\n' \
         '01. Update Debian Sources' \
@@ -80,6 +81,7 @@ show_menu() {
         '07. Install Node.js (Official Binary)' \
         '08. Install Go (Official Binary)' \
         '09. Reinstall OS' \
+        '10. Install GOST SOCKS5' \
         '' \
         '00. Exit'
     printf '%b\n' "${BLUE}======================================${NC}"
@@ -99,12 +101,14 @@ Usage:
   bash debiankit.sh reinstall --dry-run PRESET    Preview reinstallation
   sudo bash debiankit.sh reinstall reset          Cancel BEFORE reboot
 
-Debian actions: sources, user, bbr, docker, telegraf, komari, nodejs, go,
+Debian actions: sources, user, bbr, docker, telegraf, komari, nodejs, go, gost,
                 reset-init
 Reinstall presets: debian13, windows10-iot-ltsc
 Run bash debiankit.sh reinstall --help for reinstallation options.
 Menu option 09 opens Reinstall OS: choose a system, cancel pending installation,
 or return to the main menu.
+Menu option 10 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
+Use gost.sh afterward for service management; DebianKit does not manage GOST services.
 EOF
 }
 
@@ -191,6 +195,7 @@ dispatch_choice() {
         07) run_module debian nodejs ;;
         08) run_module debian go ;;
         09) reinstall_menu ;;
+        10) run_module debian gost ;;
         reset) run_module debian reset-init ;;
         *) log ERROR 'Invalid option. Select a listed number.'; return 1 ;;
     esac
@@ -226,7 +231,7 @@ main() {
     while true; do
         show_menu
         printf '\n'
-        if ! read -r -p 'Select option [00-09]: ' choice; then
+        if ! read -r -p 'Select option [00-10]: ' choice; then
             entry_error 'Interactive input is unavailable. Download the project or use the documented bash -c command.'
             return 1
         fi
