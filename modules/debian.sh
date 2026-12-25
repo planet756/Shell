@@ -2259,8 +2259,8 @@ install_komari_agent() {
 }
 
 install_gost_socks5() (
-    local architecture asset asset_url expected_sha actual_sha version package package_name package_architecture
-    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file manager_changed=no
+    local architecture asset asset_url expected_sha actual_sha version installed_version package package_name package_architecture
+    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file manager_changed=no package_changed=no package_choice
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log ERROR 'Root privileges are required.'
@@ -2368,61 +2368,82 @@ install_gost_socks5() (
         log ERROR 'GOST returned an unexpected release tag.'
         return 1
     }
-    asset="gost_${version#v}_linux_${architecture}.deb"
-    asset_url="https://github.com/go-gost/gost/releases/download/$version/$asset"
-    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-        "$asset_url" -o "$temp_dir/gost.deb" || {
-        log ERROR 'Failed to download the official GOST Debian package.'
-        return 1
-    }
-    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-        "https://github.com/go-gost/gost/releases/download/$version/checksums.txt" -o "$temp_dir/checksums.txt" || {
-        log ERROR 'Failed to download the GOST checksum manifest.'
-        return 1
-    }
-    expected_sha=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1; exit}' "$temp_dir/checksums.txt")
-    [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]] || { log ERROR 'GOST checksum is missing.'; return 1; }
-    actual_sha=$(sha256sum "$temp_dir/gost.deb" | awk '{print $1}')
-    [[ "$actual_sha" == "$expected_sha" ]] || { log ERROR 'GOST package checksum verification failed.'; return 1; }
-    package_name=$(dpkg-deb -f "$temp_dir/gost.deb" Package 2>/dev/null) || {
-        log ERROR 'Downloaded GOST package is invalid.'
-        return 1
-    }
-    package_architecture=$(dpkg-deb -f "$temp_dir/gost.deb" Architecture 2>/dev/null) || {
-        log ERROR 'Downloaded GOST package has no architecture metadata.'
-        return 1
-    }
-    [[ "$package_name" == gost && "$package_architecture" == "$architecture" ]] || {
-        log ERROR "Downloaded GOST package metadata is unexpected ($package_name/$package_architecture)."
-        return 1
-    }
-
-    package_installed=yes
-    dpkg --unpack "$temp_dir/gost.deb" > /dev/null 2>&1 || {
-        log ERROR 'Failed to unpack the GOST package.'
-        [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
-        return 1
-    }
-    if ! dpkg --configure gost > /dev/null 2>&1; then
-        log ERROR 'Failed to configure the GOST package.'
-        [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
-        return 1
+    installed_version=''
+    if command -v gost >/dev/null 2>&1; then
+        installed_version=$(gost -V 2>/dev/null | sed -nE 's/^gost[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)
     fi
-    command -v gost >/dev/null 2>&1 || {
-        log ERROR 'GOST binary was not installed.'
-        return 1
-    }
-    systemctl daemon-reload >/dev/null 2>&1 || {
-        log ERROR 'Failed to reload systemd after installing GOST.'
-        return 1
-    }
+    if [[ "$package_was_installed" == yes || -n "$installed_version" ]]; then
+        if [[ -n "$installed_version" && "$installed_version" != "${version#v}" ]]; then
+            read -r -p "Installed GOST $installed_version; latest is ${version#v}. Update the package? [y/N]: " package_choice || return 1
+        elif [[ -n "$installed_version" ]]; then
+            read -r -p "GOST $installed_version is already installed. Reinstall the package? [y/N]: " package_choice || return 1
+        else
+            read -r -p "GOST is already installed, but its version could not be detected. Reinstall the package? [y/N]: " package_choice || return 1
+        fi
+        case "${package_choice,,}" in
+            y|yes) package_changed=yes ;;
+            *) log INFO 'GOST package update skipped by the user.' ;;
+        esac
+    else
+        package_changed=yes
+    fi
+    if [[ "$package_changed" == yes ]]; then
+        asset="gost_${version#v}_linux_${architecture}.deb"
+        asset_url="https://github.com/go-gost/gost/releases/download/$version/$asset"
+        curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+            "$asset_url" -o "$temp_dir/gost.deb" || {
+            log ERROR 'Failed to download the official GOST Debian package.'
+            return 1
+        }
+        curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+            "https://github.com/go-gost/gost/releases/download/$version/checksums.txt" -o "$temp_dir/checksums.txt" || {
+            log ERROR 'Failed to download the GOST checksum manifest.'
+            return 1
+        }
+        expected_sha=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1; exit}' "$temp_dir/checksums.txt")
+        [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]] || { log ERROR 'GOST checksum is missing.'; return 1; }
+        actual_sha=$(sha256sum "$temp_dir/gost.deb" | awk '{print $1}')
+        [[ "$actual_sha" == "$expected_sha" ]] || { log ERROR 'GOST package checksum verification failed.'; return 1; }
+        package_name=$(dpkg-deb -f "$temp_dir/gost.deb" Package 2>/dev/null) || {
+            log ERROR 'Downloaded GOST package is invalid.'
+            return 1
+        }
+        package_architecture=$(dpkg-deb -f "$temp_dir/gost.deb" Architecture 2>/dev/null) || {
+            log ERROR 'Downloaded GOST package has no architecture metadata.'
+            return 1
+        }
+        [[ "$package_name" == gost && "$package_architecture" == "$architecture" ]] || {
+            log ERROR "Downloaded GOST package metadata is unexpected ($package_name/$package_architecture)."
+            return 1
+        }
+
+        package_installed=yes
+        dpkg --unpack "$temp_dir/gost.deb" > /dev/null 2>&1 || {
+            log ERROR 'Failed to unpack the GOST package.'
+            [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
+            return 1
+        }
+        if ! dpkg --configure gost > /dev/null 2>&1; then
+            log ERROR 'Failed to configure the GOST package.'
+            [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
+            return 1
+        fi
+        command -v gost >/dev/null 2>&1 || {
+            log ERROR 'GOST binary was not installed.'
+            return 1
+        }
+        systemctl daemon-reload >/dev/null 2>&1 || {
+            log ERROR 'Failed to reload systemd after installing GOST.'
+            return 1
+        }
+    fi
     install_gost_manager || return 1
-    if [[ "$old_active" == yes ]]; then
+    if [[ "$package_changed" == yes && "$old_active" == yes ]]; then
         systemctl restart gost >/dev/null 2>&1 || {
             log ERROR 'GOST was updated, but the existing service failed to restart.'
             return 1
         }
-    else
+    elif [[ "$package_changed" == yes ]]; then
         systemctl stop gost >/dev/null 2>&1 || true
         [[ "$old_enabled" == yes ]] || systemctl disable gost >/dev/null 2>&1 || true
     fi
@@ -2431,7 +2452,11 @@ install_gost_socks5() (
     else
         log INFO "GOST manager script is already current at $manager_target."
     fi
-    log SUCCESS 'GOST package is installed or updated.'
+    if [[ "$package_changed" == yes ]]; then
+        log SUCCESS 'GOST package is installed or updated.'
+    else
+        log INFO 'GOST package was left unchanged.'
+    fi
     log INFO 'Configure SOCKS5 with: sudo gost.sh add'
 )
 
