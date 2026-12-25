@@ -55,9 +55,15 @@ sudo gost.sh remove SERVICE_NAME
 sudo gost.sh restart
 sudo gost.sh status
 sudo gost.sh logs
+sudo gost.sh validate
+sudo gost.sh diagnose
+sudo gost.sh version
+sudo gost.sh update
 ```
 
-`add` is interactive. It asks for the service name, port, username, UDP relay, password and password confirmation. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
+`add` is interactive. It asks for the service name, port, username, UDP relay and password. Leave the username or password empty to generate random values. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
+
+`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `10. Install GOST SOCKS5`.
 
 ## Reinstall OS
 

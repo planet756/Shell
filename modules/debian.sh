@@ -2259,9 +2259,8 @@ install_komari_agent() {
 }
 
 install_gost_socks5() (
-    local architecture asset asset_url expected_sha actual_sha version username password port package udp_enabled udp_metadata package_name package_architecture
-    local temp_dir config_file package_was_installed old_config_present old_enabled old_active manager_source manager_target
-    local config_changed=no package_installed=no replace_config
+    local architecture asset asset_url expected_sha actual_sha version package package_name package_architecture
+    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log ERROR 'Root privileges are required.'
@@ -2271,7 +2270,6 @@ install_gost_socks5() (
         log ERROR 'systemd is required for GOST SOCKS5.'
         return 1
     }
-    config_file=${DEBIANKIT_GOST_CONFIG_FILE:-/etc/gost/gost.yml}
     manager_source="$DEBIAN_MODULE_DIR/gost.sh"
     manager_target=${DEBIANKIT_GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}
     install_gost_manager() {
@@ -2279,28 +2277,22 @@ install_gost_socks5() (
             log ERROR 'gost.sh is missing from the project.'
             return 1
         }
+        if [[ -L "$manager_target" ]]; then
+            log ERROR "GOST manager target must not be a symlink: $manager_target"
+            return 1
+        fi
+        if [[ -f "$manager_target" ]] && cmp -s "$manager_source" "$manager_target"; then
+            return 0
+        fi
         install -D -m 0755 "$manager_source" "$manager_target" || {
             log ERROR "Failed to install the GOST management command at $manager_target."
             return 1
         }
     }
-    if [[ -e "$config_file" || -L "$config_file" ]]; then
-        [[ -f "$config_file" && ! -L "$config_file" ]] || {
-            log ERROR 'The existing GOST configuration must be a regular file.'
-            return 1
-        }
-        read -r -p 'An existing GOST configuration was found. Replace it? [y/N]: ' replace_config || replace_config=n
-        if [[ ! "$replace_config" =~ ^[Yy]$ ]]; then
-            install_gost_manager || return 1
-            log INFO 'Existing GOST configuration was preserved.'
-            return 0
-        fi
-    fi
-
-    # Keep this action small on 256 MiB machines.  It does not run the normal
-    # DebianKit initialization, which would also install vim, sudo and gnupg.
+    # Keep this action small on 256 MiB machines. It only installs or updates
+    # the GOST package and manager. SOCKS5 configuration belongs to gost.sh.
     local -a missing_packages=()
-    for package in ca-certificates curl iproute2 python3; do
+    for package in ca-certificates curl; do
         if ! dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
             missing_packages+=("$package")
         fi
@@ -2318,7 +2310,7 @@ install_gost_socks5() (
             return 1
         }
     fi
-    for command_name in curl dpkg-deb sha256sum ss systemctl; do
+    for command_name in curl dpkg-deb sha256sum dpkg systemctl; do
         command -v "$command_name" >/dev/null 2>&1 || {
             log ERROR "Required command is missing: $command_name"
             return 1
@@ -2331,78 +2323,11 @@ install_gost_socks5() (
         *) log ERROR 'GOST SOCKS5 Debian packages currently support amd64 and arm64.'; return 1 ;;
     esac
 
-    read -r -p 'SOCKS5 username [proxy]: ' username
-    username=${username:-proxy}
-    [[ "$username" =~ ^[a-zA-Z0-9_.-]{1,32}$ ]] || { log ERROR 'Invalid SOCKS5 username.'; return 1; }
-    read -r -s -p 'SOCKS5 password [Enter = generate]: ' password
-    printf '\n'
-    if [[ -z "$password" ]]; then
-        password=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
-        log INFO 'A random SOCKS5 password was generated. Save it from the final output.'
-    fi
-    # The restricted alphabet keeps the value a valid unquoted YAML scalar.
-    [[ "$password" =~ ^[A-Za-z0-9_.@%+-]{8,128}$ ]] || {
-        log ERROR 'Password must be 8-128 characters using letters, numbers, . _ @ % + or -.'
-        return 1
-    }
-    read -r -p 'SOCKS5 port [1080]: ' port
-    port=${port:-1080}
-    [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1024 && "$port" -le 65535 ]] || {
-        log ERROR 'Port must be between 1024 and 65535.'
-        return 1
-    }
-    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:|\])$port$"; then
-        log ERROR "Port $port is already in use."
-        return 1
-    fi
-    read -r -p 'Enable UDP relay? [y/N]: ' udp_enabled || return 1
-    case "${udp_enabled,,}" in
-        y|yes) udp_enabled=yes ;;
-        ''|n|no) udp_enabled=no ;;
-        *) log ERROR 'Please answer y or n for UDP relay.'; return 1 ;;
-    esac
-    udp_metadata=''
-    [[ "$udp_enabled" == yes ]] && udp_metadata=$'    metadata:\n      udp: true\n      udpBufferSize: 4096'
-
     temp_dir=$(mktemp -d) || { log ERROR 'Failed to create a temporary directory.'; return 1; }
     trap 'rm -rf -- "$temp_dir"' EXIT
-    rollback_gost() {
-        local rollback_ok=yes
-        if [[ "$config_changed" == yes ]]; then
-            if [[ "$old_config_present" == yes ]]; then
-                install -m 0600 "$temp_dir/gost.yml.old" "$config_file" || rollback_ok=no
-            else
-                rm -f -- "$config_file" || rollback_ok=no
-            fi
-        fi
-        systemctl daemon-reload >/dev/null 2>&1 || rollback_ok=no
-        if [[ "$old_enabled" == yes ]]; then
-            systemctl enable gost >/dev/null 2>&1 || rollback_ok=no
-        else
-            systemctl disable gost >/dev/null 2>&1 || rollback_ok=no
-        fi
-        if [[ "$old_active" == yes ]]; then
-            systemctl restart gost >/dev/null 2>&1 || rollback_ok=no
-        else
-            systemctl stop gost >/dev/null 2>&1 || rollback_ok=no
-        fi
-        if [[ "$package_was_installed" == no && "$package_installed" == yes ]]; then
-            dpkg --purge gost >/dev/null 2>&1 || rollback_ok=no
-        fi
-        [[ "$rollback_ok" == yes ]] || log WARN 'GOST rollback was incomplete. Review the service and /etc/gost/gost.yml.'
-    }
-
     package_was_installed=no
     if dpkg-query -W -f='${db:Status-Status}' gost 2>/dev/null | grep -qx installed; then
         package_was_installed=yes
-    fi
-    old_config_present=no
-    if [[ -e "$config_file" ]]; then
-        old_config_present=yes
-        cp -a -- "$config_file" "$temp_dir/gost.yml.old" || {
-            log ERROR 'Failed to back up the existing GOST configuration.'
-            return 1
-        }
     fi
     old_enabled=no
     systemctl is-enabled --quiet gost 2>/dev/null && old_enabled=yes
@@ -2450,78 +2375,37 @@ install_gost_socks5() (
         return 1
     }
 
-    cat > "$temp_dir/gost.yml.new" <<EOF
-services:
-- name: socks5
-  addr: :$port
-  handler:
-    type: socks5
-    auth:
-      username: '$username'
-      password: '$password'
-$udp_metadata
-  listener:
-    type: tcp
-EOF
-    chmod 0600 "$temp_dir/gost.yml.new" || return 1
-    install -d -m 0755 "$(dirname -- "$config_file")" || { log ERROR 'Failed to create the GOST configuration directory.'; return 1; }
-
-    # dpkg can leave a partly unpacked package even when it returns non-zero.
-    # Mark it before invoking dpkg so the rollback path purges that state.
     package_installed=yes
     dpkg --unpack "$temp_dir/gost.deb" > /dev/null 2>&1 || {
         log ERROR 'Failed to unpack the GOST package.'
-        rollback_gost
+        [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
         return 1
     }
     if ! dpkg --configure gost > /dev/null 2>&1; then
         log ERROR 'Failed to configure the GOST package.'
-        rollback_gost
+        [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
         return 1
     fi
-    install -m 0600 "$temp_dir/gost.yml.new" "$config_file" || {
-        log ERROR 'Failed to install the GOST configuration.'
-        rollback_gost
-        return 1
-    }
-    config_changed=yes
     command -v gost >/dev/null 2>&1 || {
         log ERROR 'GOST binary was not installed.'
-        rollback_gost
         return 1
     }
     systemctl daemon-reload >/dev/null 2>&1 || {
         log ERROR 'Failed to reload systemd after installing GOST.'
-        rollback_gost
         return 1
     }
-    systemctl enable gost >/dev/null 2>&1 || {
-        log ERROR 'Failed to enable gost.service.'
-        rollback_gost
-        return 1
-    }
-    systemctl restart gost >/dev/null 2>&1 || {
-        log ERROR 'GOST failed to start.'
-        rollback_gost
-        return 1
-    }
-    sleep 1
-    if ! systemctl is-active --quiet gost; then
-        log ERROR 'GOST service is not active.'
-        rollback_gost
-        return 1
-    fi
-    if ! ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:|\])$port$"; then
-        log ERROR 'GOST is active but the SOCKS5 port is not listening.'
-        rollback_gost
-        return 1
-    fi
     install_gost_manager || return 1
-    if [[ -t 0 ]]; then
-        printf '\nGOST SOCKS5 is ready.\nUsername: %s\nPort: %s\nSave the password you entered.\n' "$username" "$port"
-        [[ -n "$password" ]] && printf 'Password: %s\n' "$password"
+    if [[ "$old_active" == yes ]]; then
+        systemctl restart gost >/dev/null 2>&1 || {
+            log ERROR 'GOST was updated, but the existing service failed to restart.'
+            return 1
+        }
+    else
+        systemctl stop gost >/dev/null 2>&1 || true
+        [[ "$old_enabled" == yes ]] || systemctl disable gost >/dev/null 2>&1 || true
     fi
-    log SUCCESS "Installed the GOST management command at $manager_target."
+    log SUCCESS 'GOST package and manager are installed or updated.'
+    log INFO 'Configure SOCKS5 with: sudo gost.sh add'
 )
 
 debian_main() {

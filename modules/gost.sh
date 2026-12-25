@@ -7,6 +7,9 @@ set -u
 
 readonly GOST_CONFIG_FILE="${GOST_CONFIG_FILE:-/etc/gost/gost.yml}"
 readonly GOST_SERVICE="gost"
+readonly GOST_LOCK_FILE="${GOST_LOCK_FILE:-/run/debiankit-gost.lock}"
+readonly GOST_MANAGER_PATH="${GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}"
+GOST_LOCK_FD=''
 
 print_usage() {
     cat <<'EOF'
@@ -22,6 +25,11 @@ Usage:
   sudo gost.sh restart
   sudo gost.sh status
   sudo gost.sh logs
+  sudo gost.sh logs --follow
+  sudo gost.sh validate
+  sudo gost.sh diagnose
+  sudo gost.sh version
+  sudo gost.sh update
 
 Commands:
   help       Show this help message.
@@ -33,10 +41,14 @@ Commands:
   restart    Restart gost.service.
   status     Show the gost.service status.
   logs       Show the latest 100 gost.service log entries.
+  validate   Validate the managed services section without restarting GOST.
+  diagnose   Check the service state and configured TCP/UDP listeners.
+  version    Show the installed GOST version.
+  update     Install the latest official GOST package without changing config.
 
-The add wizard asks for the service name, TCP port, username, UDP relay choice,
-password and password confirmation. Press Enter at the password prompt to
-generate a random password. Password input is hidden.
+The add wizard asks for the service name, TCP port, username, UDP relay choice
+and password. Leave the username or password empty to generate random values.
+Password input is hidden.
 
 Configuration:
   /etc/gost/gost.yml
@@ -66,13 +78,162 @@ require_config() {
 
 require_tools() {
     local command_name
-    for command_name in python3 systemctl ss; do
+    for command_name in python3 systemctl ss flock; do
         command -v "$command_name" >/dev/null 2>&1 || {
             printf 'ERROR: required command is missing: %s\n' "$command_name" >&2
             return 1
         }
     done
 }
+
+acquire_manager_lock() {
+    [[ -n "$GOST_LOCK_FD" ]] && return 0
+    exec {GOST_LOCK_FD}>"$GOST_LOCK_FILE" || {
+        printf 'ERROR: cannot create the GOST manager lock.\n' >&2
+        return 1
+    }
+    flock -n "$GOST_LOCK_FD" || {
+        printf 'ERROR: another GOST operation is already running.\n' >&2
+        return 1
+    }
+}
+
+validate_configuration() {
+    require_config || return 1
+    require_tools || return 1
+    python3 - "$GOST_CONFIG_FILE" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+lines = text.splitlines()
+if "services:" not in lines:
+    raise SystemExit("ERROR: configuration has no top-level services section")
+names = set()
+ports = set()
+for index, line in enumerate(lines):
+    if not line.startswith("- name:"):
+        continue
+    name = line.split(":", 1)[1].strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", name):
+        raise SystemExit(f"ERROR: invalid service name near line {index + 1}")
+    if name in names:
+        raise SystemExit(f"ERROR: duplicate service name: {name}")
+    names.add(name)
+    block = "\n".join(lines[index:index + 20])
+    port = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
+    if not port or not 1024 <= int(port.group(1)) <= 65535:
+        raise SystemExit(f"ERROR: invalid port for service: {name}")
+    if port.group(1) in ports:
+        raise SystemExit(f"ERROR: duplicate service port: {port.group(1)}")
+    ports.add(port.group(1))
+    if "type: socks5" not in block or "username:" not in block or "password:" not in block:
+        raise SystemExit(f"ERROR: incomplete SOCKS5 authentication for service: {name}")
+if not names:
+    raise SystemExit("ERROR: no SOCKS5 services are configured")
+print(f"Configuration is valid ({len(names)} service(s)).")
+PY
+}
+
+diagnose_gost() {
+    require_root || return 1
+    validate_configuration || return 1
+    local active='no'
+    systemctl is-active --quiet "$GOST_SERVICE" && active='yes'
+    printf 'Service active: %s\n' "$active"
+    list_services
+    printf '\nTCP listeners:\n'
+    ss -H -ltn | awk '{print $4}'
+    printf '\nUDP listeners:\n'
+    ss -H -lun | awk '{print $4}'
+    [[ "$active" == yes ]] || return 1
+}
+
+update_gost() (
+    local architecture version asset temp_dir expected_sha actual_sha package_name package_architecture
+    local old_active=no config_file="$GOST_CONFIG_FILE" config_present=no
+    require_root || return 1
+    require_tools || return 1
+    for command_name in curl sha256sum dpkg-deb dpkg sed awk install; do
+        command -v "$command_name" >/dev/null 2>&1 || {
+            printf 'ERROR: required command is missing: %s\n' "$command_name" >&2
+            return 1
+        }
+    done
+    acquire_manager_lock || return 1
+    case "$(uname -m)" in
+        x86_64|amd64) architecture=amd64 ;;
+        aarch64|arm64) architecture=arm64 ;;
+        *) printf 'ERROR: GOST Debian packages support amd64 and arm64.\n' >&2; return 1 ;;
+    esac
+    systemctl is-active --quiet "$GOST_SERVICE" && old_active=yes
+    temp_dir=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+        https://api.github.com/repos/go-gost/gost/releases/latest -o "$temp_dir/release.json" || {
+        printf 'ERROR: failed to resolve the latest GOST release.\n' >&2; return 1;
+    }
+    version=$(sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$temp_dir/release.json" | head -n1)
+    [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'ERROR: invalid GOST release tag.\n' >&2; return 1; }
+    asset="gost_${version#v}_linux_${architecture}.deb"
+    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+        "https://github.com/go-gost/gost/releases/download/$version/$asset" -o "$temp_dir/gost.deb" || {
+        printf 'ERROR: failed to download the official GOST package.\n' >&2; return 1;
+    }
+    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+        "https://github.com/go-gost/gost/releases/download/$version/checksums.txt" -o "$temp_dir/checksums.txt" || {
+        printf 'ERROR: failed to download the GOST checksum manifest.\n' >&2; return 1;
+    }
+    expected_sha=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1; exit}' "$temp_dir/checksums.txt")
+    [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]] || { printf 'ERROR: GOST checksum is missing.\n' >&2; return 1; }
+    actual_sha=$(sha256sum "$temp_dir/gost.deb" | awk '{print $1}')
+    [[ "$actual_sha" == "$expected_sha" ]] || { printf 'ERROR: GOST package checksum verification failed.\n' >&2; return 1; }
+    package_name=$(dpkg-deb -f "$temp_dir/gost.deb" Package 2>/dev/null) || return 1
+    package_architecture=$(dpkg-deb -f "$temp_dir/gost.deb" Architecture 2>/dev/null) || return 1
+    [[ "$package_name" == gost && "$package_architecture" == "$architecture" ]] || {
+        printf 'ERROR: GOST package metadata is unexpected.\n' >&2; return 1;
+    }
+    if [[ -f "$config_file" && ! -L "$config_file" ]]; then
+        config_present=yes
+        cp -a -- "$config_file" "$temp_dir/gost.yml.old" || return 1
+    fi
+    rollback_update() {
+        if [[ "$config_present" == yes ]]; then
+            install -m 0600 "$temp_dir/gost.yml.old" "$config_file" || true
+        fi
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [[ "$old_active" == yes ]]; then
+            systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || true
+        else
+            systemctl stop "$GOST_SERVICE" >/dev/null 2>&1 || true
+        fi
+    }
+    dpkg --unpack "$temp_dir/gost.deb" >/dev/null 2>&1 || {
+        rollback_update
+        printf 'ERROR: failed to unpack GOST.\n' >&2
+        return 1
+    }
+    dpkg --configure gost >/dev/null 2>&1 || {
+        rollback_update
+        printf 'ERROR: failed to configure GOST.\n' >&2
+        return 1
+    }
+    systemctl daemon-reload >/dev/null 2>&1 || {
+        rollback_update
+        return 1
+    }
+    systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || {
+        rollback_update
+        printf 'ERROR: GOST failed to restart after update. Configuration was restored.\n' >&2
+        return 1
+    }
+    if ! systemctl is-active --quiet "$GOST_SERVICE"; then
+        rollback_update
+        printf 'ERROR: GOST is not active after update. Configuration was restored.\n' >&2
+        return 1
+    fi
+    printf 'GOST updated to %s.\n' "$version"
+)
 
 list_services() {
     require_config || return 1
@@ -126,8 +287,18 @@ change_config() {
     local operation="$1" name="${2:-}" port="${3:-}" username="${4:-}" password=''
     local directory temporary backup secret_file
     require_root || return 1
-    require_config || return 1
     require_tools || return 1
+    if [[ "$operation" != add ]]; then
+        require_config || return 1
+    fi
+    acquire_manager_lock || return 1
+    if [[ ! -d "$(dirname -- "$GOST_CONFIG_FILE")" ]]; then
+        [[ "$operation" == add ]] || {
+            printf 'ERROR: GOST configuration directory does not exist.\n' >&2
+            return 1
+        }
+        install -d -m 0755 "$(dirname -- "$GOST_CONFIG_FILE")" || return 1
+    fi
     [[ -w "$(dirname -- "$GOST_CONFIG_FILE")" ]] || {
         printf 'ERROR: GOST configuration directory is not writable.\n' >&2
         return 1
@@ -141,8 +312,11 @@ change_config() {
         port=${port:-1080}
         validate_value 'port' "$port" '^[0-9]{1,5}$' || return 1
         (( port >= 1024 && port <= 65535 )) || { printf 'ERROR: port must be between 1024 and 65535.\n' >&2; return 1; }
-        read -r -p 'SOCKS5 username [proxy]: ' username || return 1
-        username=${username:-proxy}
+        read -r -p 'SOCKS5 username [Enter = generate]: ' username || return 1
+        if [[ -z "$username" ]]; then
+            username="proxy_$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 10)"
+            printf 'Generated username: %s\n' "$username"
+        fi
         validate_value 'username' "$username" '^[A-Za-z0-9_.-]{1,32}$' || return 1
         local udp_enabled
         read -r -p 'Enable UDP relay? [y/N]: ' udp_enabled || return 1
@@ -156,14 +330,6 @@ change_config() {
         if [[ -z "$password" ]]; then
             password=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
             printf 'Generated password: %s\n' "$password"
-        else
-            local password_confirmation
-            read -r -s -p 'Confirm SOCKS5 password: ' password_confirmation || return 1
-            printf '\n'
-            [[ "$password" == "$password_confirmation" ]] || {
-                printf 'ERROR: passwords do not match.\n' >&2
-                return 1
-            }
         fi
         validate_value 'password' "$password" '^[A-Za-z0-9_.@%+-]{8,128}$' || return 1
         if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:|\])$port$"; then
@@ -175,6 +341,10 @@ change_config() {
     fi
 
     directory=$(dirname -- "$GOST_CONFIG_FILE")
+    if [[ ! -e "$GOST_CONFIG_FILE" ]]; then
+        printf 'services:\n' > "$GOST_CONFIG_FILE" || return 1
+        chmod 0600 "$GOST_CONFIG_FILE" || return 1
+    fi
     temporary=$(mktemp "$directory/.gost.yml.XXXXXX") || return 1
     backup=$(mktemp "$directory/.gost.yml.backup.XXXXXX") || { rm -f -- "$temporary"; return 1; }
     secret_file=$(mktemp "$directory/.gost.secret.XXXXXX") || { rm -f -- "$temporary" "$backup"; return 1; }
@@ -258,6 +428,16 @@ PY
     printf 'GOST configuration updated successfully.\n'
 }
 
+show_gost_version() {
+    require_root || return 1
+    if command -v gost >/dev/null 2>&1; then
+        printf 'GOST: '
+        gost --version 2>/dev/null | head -n1 || true
+    else
+        printf 'GOST: not installed\n'
+    fi
+}
+
 case "${1:-help}" in
     list)
         list_services
@@ -273,10 +453,24 @@ case "${1:-help}" in
     start|stop|restart|status|logs)
         require_root || exit 1
         case "$1" in
-            logs) journalctl -u "$GOST_SERVICE" --no-pager -n 100 ;;
+            logs)
+                if [[ "${2:-}" == --follow ]]; then journalctl -u "$GOST_SERVICE" -f; else journalctl -u "$GOST_SERVICE" --no-pager -n 100; fi
+                ;;
             status) systemctl status "$GOST_SERVICE" --no-pager ;;
             *) systemctl "$1" "$GOST_SERVICE" ;;
         esac
+        ;;
+    validate)
+        validate_configuration
+        ;;
+    diagnose)
+        diagnose_gost
+        ;;
+    version)
+        show_gost_version
+        ;;
+    update)
+        update_gost
         ;;
     help|-h|--help)
         print_usage
