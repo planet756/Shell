@@ -86,6 +86,13 @@ require_tools() {
     done
 }
 
+secure_service_config() {
+    # The new installation uses GOST's official DynamicUser systemd unit.
+    # Its transient UID cannot own a persistent file, so keep the config root-owned.
+    chown root:root "$GOST_CONFIG_FILE" || return 1
+    chmod 0644 "$GOST_CONFIG_FILE"
+}
+
 acquire_manager_lock() {
     [[ -n "$GOST_LOCK_FD" ]] && return 0
     exec {GOST_LOCK_FD}>"$GOST_LOCK_FILE" || {
@@ -200,6 +207,7 @@ update_gost() (
     rollback_update() {
         if [[ "$config_present" == yes ]]; then
             install -m 0600 "$temp_dir/gost.yml.old" "$config_file" || true
+            secure_service_config || true
         fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         if [[ "$old_active" == yes ]]; then
@@ -266,7 +274,7 @@ for block in blocks:
     if not name:
         continue
     port = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
-    user = re.search(r"(?m)^\s+username:\s*([^\s]+)\s*$", block)
+    user = re.search(r"(?m)^\s+username:\s*['\"]?([^'\"\s]+)['\"]?\s*$", block)
     udp = bool(re.search(r"(?m)^\s+udp:\s*true\s*$", block, re.I))
     print(f"{name.group(1)}\t{port.group(1) if port else '-'}\t{user.group(1) if user else '-'}\t{'yes' if udp else 'no'}")
     found = True
@@ -343,7 +351,7 @@ change_config() {
     directory=$(dirname -- "$GOST_CONFIG_FILE")
     if [[ ! -e "$GOST_CONFIG_FILE" ]]; then
         printf 'services:\n' > "$GOST_CONFIG_FILE" || return 1
-        chmod 0600 "$GOST_CONFIG_FILE" || return 1
+        chmod 0644 "$GOST_CONFIG_FILE" || return 1
     fi
     temporary=$(mktemp "$directory/.gost.yml.XXXXXX") || return 1
     backup=$(mktemp "$directory/.gost.yml.backup.XXXXXX") || { rm -f -- "$temporary"; return 1; }
@@ -417,10 +425,17 @@ PY
         rm -f -- "$temporary"
         return 1
     fi
-    chmod 0600 "$temporary" || return 1
+    chmod 0644 "$temporary" || return 1
     mv -fT -- "$temporary" "$GOST_CONFIG_FILE" || return 1
+    secure_service_config || {
+        cp -a -- "$backup" "$GOST_CONFIG_FILE"
+        secure_service_config || true
+        printf 'ERROR: could not set GOST configuration ownership for gost.service.\n' >&2
+        return 1
+    }
     if ! systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || ! systemctl is-active --quiet "$GOST_SERVICE"; then
         cp -a -- "$backup" "$GOST_CONFIG_FILE"
+        secure_service_config || true
         systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || true
         printf 'ERROR: GOST failed to reload. The previous configuration was restored.\n' >&2
         return 1
@@ -457,6 +472,10 @@ case "${1:-help}" in
                 if [[ "${2:-}" == --follow ]]; then journalctl -u "$GOST_SERVICE" -f; else journalctl -u "$GOST_SERVICE" --no-pager -n 100; fi
                 ;;
             status) systemctl status "$GOST_SERVICE" --no-pager ;;
+            start|restart)
+                require_config || exit 1
+                secure_service_config || exit 1
+                systemctl "$1" "$GOST_SERVICE" ;;
             *) systemctl "$1" "$GOST_SERVICE" ;;
         esac
         ;;

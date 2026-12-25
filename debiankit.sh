@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.6.1'
+readonly DEBIANKIT_VERSION='1.6.2'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -81,7 +81,7 @@ show_menu() {
         '07. Install Node.js (Official Binary)' \
         '08. Install Go (Official Binary)' \
         '09. Reinstall OS' \
-        '10. Install GOST SOCKS5' \
+        '10. Install GOST' \
         '' \
         '00. Exit'
     printf '%b\n' "${BLUE}======================================${NC}"

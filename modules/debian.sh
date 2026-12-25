@@ -2260,7 +2260,7 @@ install_komari_agent() {
 
 install_gost_socks5() (
     local architecture asset asset_url expected_sha actual_sha version package package_name package_architecture
-    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active
+    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log ERROR 'Root privileges are required.'
@@ -2272,6 +2272,7 @@ install_gost_socks5() (
     }
     manager_source="$DEBIAN_MODULE_DIR/gost.sh"
     manager_target=${DEBIANKIT_GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}
+    config_file=${DEBIANKIT_GOST_CONFIG_FILE:-/etc/gost/gost.yml}
     install_gost_manager() {
         [[ -f "$manager_source" ]] || {
             log ERROR 'gost.sh is missing from the project.'
@@ -2288,6 +2289,26 @@ install_gost_socks5() (
             log ERROR "Failed to install the GOST management command at $manager_target."
             return 1
         }
+    }
+    install -d -m 0755 "$(dirname -- "$config_file")" || {
+        log ERROR 'Failed to create the GOST configuration directory.'
+        return 1
+    }
+    if [[ -e "$config_file" || -L "$config_file" ]]; then
+        [[ -f "$config_file" && ! -L "$config_file" ]] || {
+            log ERROR 'The existing GOST configuration must be a regular file.'
+            return 1
+        }
+    else
+        printf 'services:\n' > "$config_file" || {
+            log ERROR 'Failed to create the GOST base configuration.'
+            return 1
+        }
+        chmod 0644 "$config_file" || return 1
+    fi
+    chmod 0644 "$config_file" || {
+        log ERROR 'Failed to set GOST configuration permissions.'
+        return 1
     }
     # Keep this action small on 256 MiB machines. It only installs or updates
     # the GOST package and manager. SOCKS5 configuration belongs to gost.sh.

@@ -26,7 +26,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/mai
 07. Install Node.js (Official Binary)
 08. Install Go (Official Binary)
 09. Reinstall OS
-10. Install GOST SOCKS5
+10. Install GOST
 00. Exit
 ```
 
@@ -43,7 +43,7 @@ bash debiankit.sh --help
 
 ## GOST SOCKS5
 
-Menu option 10 installs one authenticated SOCKS5 service and the standalone manager `/usr/local/sbin/gost.sh`. GOST is downloaded from its official GitHub Release and verified with `checksums.txt`.
+Menu option 10 installs GOST, creates the empty base configuration `/etc/gost/gost.yml`, and installs the standalone manager `/usr/local/sbin/gost.sh`. It does not create a SOCKS5 service or ask for credentials. GOST is downloaded from its official GitHub Release and verified with `checksums.txt`.
 
 After installation, use `gost.sh` directly:
 
@@ -63,7 +63,7 @@ sudo gost.sh update
 
 `add` is interactive. It asks for the service name, port, username, UDP relay and password. Leave the username or password empty to generate random values. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
 
-`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `10. Install GOST SOCKS5`.
+`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `10. Install GOST`.
 
 ## Reinstall OS
 
