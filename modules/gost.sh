@@ -9,58 +9,86 @@ readonly GOST_CONFIG_FILE="${GOST_CONFIG_FILE:-/etc/gost/gost.yml}"
 readonly GOST_SERVICE="gost"
 readonly GOST_LOCK_FILE="${GOST_LOCK_FILE:-/run/debiankit-gost.lock}"
 readonly GOST_MANAGER_PATH="${GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}"
+readonly GOST_SERVER_FILE="${GOST_SERVER_FILE:-/etc/gost/server.conf}"
 GOST_LOCK_FD=''
 
 print_usage() {
+    local gost_version=''
+    if command -v gost >/dev/null 2>&1; then
+        gost_version=$(gost -V 2>/dev/null | head -n1 || true)
+    fi
+    printf 'GOST SOCKS5 manager%s\n\n' "${gost_version:+ - $gost_version}"
     cat <<'EOF'
-GOST SOCKS5 manager
-
-Usage:
-  sudo gost.sh help
-  sudo gost.sh list
-  sudo gost.sh add
-  sudo gost.sh remove SERVICE_NAME
-  sudo gost.sh start
-  sudo gost.sh stop
-  sudo gost.sh restart
-  sudo gost.sh status
-  sudo gost.sh logs
-  sudo gost.sh logs --follow
-  sudo gost.sh validate
-  sudo gost.sh diagnose
-  sudo gost.sh version
-  sudo gost.sh update
-
 Commands:
   help       Show this help message.
   list       Show configured SOCKS5 services, credentials and UDP status.
   add        Start the interactive wizard for a new SOCKS5 service.
+  server     View or change the public server address used in node links.
   remove     Remove one service by name, then validate and reload GOST.
-  start      Start gost.service.
-  stop       Stop gost.service.
   restart    Restart gost.service.
   status     Show the gost.service status.
-  logs       Show the latest 100 gost.service log entries.
-  validate   Validate the managed services section without restarting GOST.
-  diagnose   Check the service state and configured TCP/UDP listeners.
-  version    Show the installed GOST version.
   update     Install the latest official GOST package without changing config.
-
-The add wizard asks for the service name, TCP port, username, UDP relay choice
-and password. Leave the username or password empty to generate random values.
-Password input is hidden.
 
 Configuration:
   /etc/gost/gost.yml
   The service is managed by systemd as gost.service.
+  The public server address is stored in /etc/gost/server.conf.
 
 Notes:
-  All service and configuration commands require root privileges. The list
-  command displays passwords and is intentionally root-only.
-  UDP relay is disabled by default and requires UDP to be allowed by the VPS
-  provider and firewall. Configuration changes are backed up and rolled back
-  if the service cannot restart successfully.
+  Root required. UDP is off by default. Changes roll back if restart fails.
 EOF
+}
+
+print_socks5_link() {
+    local host link
+    host=$(get_server_address || true)
+    if [[ -z "$host" || "$host" =~ [[:space:]] ]]; then
+        printf 'WARNING: server address is not configured. Run: gost.sh server\n' >&2
+        return 0
+    fi
+    link=$(python3 - "$host" "$username" "$secret_file" "$port" <<'PY'
+import ipaddress
+import sys
+from urllib.parse import quote
+
+host, username, password_file, port = sys.argv[1:]
+password = open(password_file, encoding="utf-8").read()
+try:
+    if ipaddress.ip_address(host).version == 6:
+        host = f"[{host}]"
+except ValueError:
+    pass
+print(f"socks5://{quote(username, safe='')}:{quote(password, safe='')}@{host}:{port}")
+PY
+    ) || {
+        printf 'WARNING: could not build the SOCKS5 node link.\n' >&2
+        return 0
+    }
+    printf '\nSOCKS5 node link:\n%s\n' "$link"
+}
+
+get_server_address() {
+    [[ -s "$GOST_SERVER_FILE" ]] || return 1
+    head -n1 "$GOST_SERVER_FILE" | tr -d '[:space:]'
+}
+
+configure_server_address() {
+    local current address directory
+    require_root || return 1
+    directory=$(dirname -- "$GOST_SERVER_FILE")
+    install -d -m 0755 "$directory" || return 1
+    current=$(get_server_address || true)
+    [[ -n "$current" ]] && printf 'Current server address: %s\n' "$current"
+    read -r -p "Server address [${current:-auto-detect}]: " address || return 1
+    address=${address:-$current}
+    [[ -n "$address" ]] || address=$(curl -4 -fsS --connect-timeout 5 https://api.ipify.org 2>/dev/null || true)
+    [[ -n "$address" && "$address" != *[[:space:]]* ]] || {
+        printf 'ERROR: a valid server address is required.\n' >&2
+        return 1
+    }
+    printf '%s\n' "$address" > "$GOST_SERVER_FILE" || return 1
+    chmod 0600 "$GOST_SERVER_FILE"
+    printf 'Server address saved: %s\n' "$address"
 }
 
 require_root() {
@@ -451,13 +479,14 @@ PY
         return 1
     fi
     printf 'GOST configuration updated successfully.\n'
+    print_socks5_link
 }
 
 show_gost_version() {
     require_root || return 1
     if command -v gost >/dev/null 2>&1; then
         printf 'GOST: '
-        gost --version 2>/dev/null | head -n1 || true
+        gost -V 2>/dev/null | head -n1 || true
     else
         printf 'GOST: not installed\n'
     fi
@@ -468,25 +497,24 @@ case "${1:-help}" in
         list_services
         ;;
     add)
-        [[ $# -eq 1 ]] || { printf 'ERROR: add is interactive. Run: sudo gost.sh add\n' >&2; exit 2; }
+        [[ $# -eq 1 ]] || { printf 'ERROR: add is interactive. Run: gost.sh add\n' >&2; exit 2; }
         change_config add
+        ;;
+    server)
+        configure_server_address
         ;;
     remove|delete)
         [[ $# -eq 2 ]] || { print_usage >&2; exit 2; }
         change_config remove "$2"
         ;;
-    start|stop|restart|status|logs)
+    restart|status)
         require_root || exit 1
         case "$1" in
-            logs)
-                if [[ "${2:-}" == --follow ]]; then journalctl -u "$GOST_SERVICE" -f; else journalctl -u "$GOST_SERVICE" --no-pager -n 100; fi
-                ;;
             status) systemctl status "$GOST_SERVICE" --no-pager ;;
-            start|restart)
+            restart)
                 require_config || exit 1
                 secure_service_config || exit 1
                 systemctl "$1" "$GOST_SERVICE" ;;
-            *) systemctl "$1" "$GOST_SERVICE" ;;
         esac
         ;;
     validate)

@@ -48,17 +48,14 @@ Menu option 10 installs GOST, creates the empty base configuration `/etc/gost/go
 After installation, use `gost.sh` directly:
 
 ```bash
-sudo gost.sh help
-sudo gost.sh list
-sudo gost.sh add
-sudo gost.sh remove SERVICE_NAME
-sudo gost.sh restart
-sudo gost.sh status
-sudo gost.sh logs
-sudo gost.sh validate
-sudo gost.sh diagnose
-sudo gost.sh version
-sudo gost.sh update
+gost.sh help
+gost.sh list
+gost.sh add
+gost.sh server
+gost.sh remove SERVICE_NAME
+gost.sh restart
+gost.sh status
+gost.sh update
 ```
 
 `add` is interactive. It asks for the service name, port, username, UDP relay and password. Leave the username or password empty to generate random values. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
