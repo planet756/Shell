@@ -22,9 +22,9 @@ print_usage() {
 Commands:
   help       Show this help message.
   list       Show configured SOCKS5 services, credentials and UDP status.
-  add        Start the interactive wizard for a new SOCKS5 service.
+  add        Set the server address if missing, then add a SOCKS5 service.
   server     View or change the public server address used in node links.
-  remove     Remove one service by name, then validate and reload GOST.
+  remove     Remove a service by name. Removing the last one stops GOST.
   restart    Restart gost.service.
   status     Show the gost.service status.
   update     Install the official GOST package only when a newer release exists.
@@ -40,24 +40,15 @@ EOF
 }
 
 print_socks5_link() {
-    local host link
-    host=$(get_server_address || true)
-    if [[ -z "$host" || "$host" =~ [[:space:]] ]]; then
-        printf 'WARNING: server address is not configured. Run: gost.sh server\n' >&2
-        return 0
-    fi
+    local host="$1" link
     link=$(python3 - "$host" "$username" "$secret_file" "$port" <<'PY'
-import ipaddress
 import sys
 from urllib.parse import quote
 
 host, username, password_file, port = sys.argv[1:]
 password = open(password_file, encoding="utf-8").read()
-try:
-    if ipaddress.ip_address(host).version == 6:
-        host = f"[{host}]"
-except ValueError:
-    pass
+if ":" in host:
+    host = f"[{host}]"
 print(f"socks5://{quote(username, safe='')}:{quote(password, safe='')}@{host}:{port}")
 PY
     ) || {
@@ -67,27 +58,69 @@ PY
     printf '\nSOCKS5 node link:\n%s\n' "$link"
 }
 
-get_server_address() {
-    [[ -s "$GOST_SERVER_FILE" ]] || return 1
-    head -n1 "$GOST_SERVER_FILE" | tr -d '[:space:]'
+normalize_server_address() {
+    python3 - "$1" <<'PY'
+import ipaddress
+import re
+import sys
+
+host = sys.argv[1]
+if "%" in host:
+    sys.exit(1)
+try:
+    if host.startswith("[") and host.endswith("]"):
+        host = str(ipaddress.IPv6Address(host[1:-1]))
+    else:
+        host = str(ipaddress.ip_address(host))
+except ValueError:
+    name = host.removesuffix(".")
+    if len(name) > 253 or re.fullmatch(r"[0-9.]+", name) or not all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+        for part in name.split(".")
+    ):
+        sys.exit(1)
+print(host)
+PY
 }
 
 configure_server_address() {
-    local current address directory
-    require_root || return 1
+    local mode="$1" current='' address directory temporary
+    local -n selected="$2"
     directory=$(dirname -- "$GOST_SERVER_FILE")
-    install -d -m 0755 "$directory" || return 1
-    current=$(get_server_address || true)
+    if [[ -L "$directory" || -L "$GOST_SERVER_FILE" || ( -e "$GOST_SERVER_FILE" && ! -f "$GOST_SERVER_FILE" ) ]]; then
+        printf 'ERROR: unsafe GOST server address path.\n' >&2
+        return 1
+    fi
+    if [[ -s "$GOST_SERVER_FILE" ]]; then
+        current=$(<"$GOST_SERVER_FILE") || return 1
+        current=$(normalize_server_address "$current") || current=''
+    fi
+    if [[ "$mode" == add && -n "$current" ]]; then
+        selected=$current
+        return 0
+    fi
     [[ -n "$current" ]] && printf 'Current server address: %s\n' "$current"
     read -r -p "Server address [${current:-auto-detect}]: " address || return 1
     address=${address:-$current}
-    [[ -n "$address" ]] || address=$(curl -4 -fsS --connect-timeout 5 https://api.ipify.org 2>/dev/null || true)
-    [[ -n "$address" && "$address" != *[[:space:]]* ]] || {
-        printf 'ERROR: a valid server address is required.\n' >&2
+    if [[ -z "$address" ]]; then
+        if ! address=$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null) ||
+           [[ ! "$address" =~ ^[0-9.]+$ ]]; then
+            printf 'ERROR: could not detect a public IPv4 address. Enter a domain or IP manually.\n' >&2
+            return 1
+        fi
+    fi
+    address=$(normalize_server_address "$address") || {
+        printf 'ERROR: enter a domain or IP address without a scheme or port.\n' >&2
         return 1
     }
-    printf '%s\n' "$address" > "$GOST_SERVER_FILE" || return 1
-    chmod 0600 "$GOST_SERVER_FILE"
+    [[ -d "$directory" ]] || install -d -m 0755 "$directory" || return 1
+    temporary=$(mktemp "$directory/.server.conf.XXXXXX") || return 1
+    if ! printf '%s\n' "$address" > "$temporary" || ! mv -fT -- "$temporary" "$GOST_SERVER_FILE"; then
+        rm -f -- "$temporary"
+        printf 'ERROR: failed to save the GOST server address.\n' >&2
+        return 1
+    fi
+    selected=$address
     printf 'Server address saved: %s\n' "$address"
 }
 
@@ -339,7 +372,7 @@ validate_value() {
 
 change_config() {
     local operation="$1" name="${2:-}" port="${3:-}" username="${4:-}" password=''
-    local directory temporary backup secret_file
+    local directory temporary backup secret_file server_address remaining
     require_root || return 1
     require_tools || return 1
     if [[ "$operation" != add ]]; then
@@ -359,6 +392,7 @@ change_config() {
     }
 
     if [[ "$operation" == add ]]; then
+        configure_server_address add server_address || return 1
         read -r -p 'SOCKS5 service name [socks5-1080]: ' name || return 1
         name=${name:-socks5-1080}
         validate_value 'service name' "$name" '^[A-Za-z0-9_.-]{1,32}$' || return 1
@@ -406,9 +440,9 @@ change_config() {
     printf '%s' "$password" > "$secret_file" || { rm -f -- "$temporary" "$backup" "$secret_file"; return 1; }
     cleanup_manager_files() { rm -f -- "$temporary" "$backup" "$secret_file"; }
     trap cleanup_manager_files RETURN
-    cp -a -- "$GOST_CONFIG_FILE" "$backup" || return 1
+    cp -- "$GOST_CONFIG_FILE" "$backup" || return 1
 
-    if ! python3 - "$GOST_CONFIG_FILE" "$temporary" "$operation" "$name" "$port" "$username" "$secret_file" "${udp_enabled:-no}" <<'PY'
+    remaining=$(python3 - "$GOST_CONFIG_FILE" "$temporary" "$operation" "$name" "$port" "$username" "$secret_file" "${udp_enabled:-no}" <<'PY'
 import re
 import sys
 
@@ -462,13 +496,30 @@ elif operation == "remove":
     records = [item for item in records if item[0] != name]
     if len(records) == before:
         raise SystemExit("ERROR: service was not found")
-    if not records:
-        raise SystemExit("ERROR: at least one SOCKS5 service must remain")
 
-open(target, "w", encoding="utf-8").write(header + "\n".join(item[2].rstrip("\r\n") for item in records) + "\n" + suffix)
+services = "".join(item[2].rstrip("\r\n") + "\n" for item in records)
+with open(target, "w", encoding="utf-8") as output:
+    output.write(header + services + suffix)
+print(len(records))
 PY
-    then
-        rm -f -- "$temporary"
+    ) || return 1
+    if [[ "$remaining" == 0 ]]; then
+        # Keep the original configuration in place until GOST has stopped.
+        local was_active=no state
+        systemctl is-active --quiet "$GOST_SERVICE" && was_active=yes
+        if ! systemctl stop "$GOST_SERVICE" ||
+           ! state=$(systemctl show --property=ActiveState --value "$GOST_SERVICE") ||
+           [[ "$state" != inactive ]]; then
+            printf 'ERROR: could not confirm GOST stopped. The configuration is unchanged.\n' >&2
+        elif ! mv -fT -- "$temporary" "$GOST_CONFIG_FILE"; then
+            printf 'ERROR: could not remove the last service. The configuration is unchanged.\n' >&2
+        else
+            printf 'Last SOCKS5 service removed. GOST stopped.\n'
+            return 0
+        fi
+        if [[ "$was_active" == yes ]] && ! systemctl start "$GOST_SERVICE"; then
+            printf 'ERROR: could not start GOST with the original configuration.\n' >&2
+        fi
         return 1
     fi
     chmod 0644 "$temporary" || return 1
@@ -487,7 +538,9 @@ PY
         return 1
     fi
     printf 'GOST configuration updated successfully.\n'
-    print_socks5_link
+    if [[ "$operation" == add ]]; then
+        print_socks5_link "$server_address"
+    fi
 }
 
 show_gost_version() {
@@ -509,7 +562,9 @@ case "${1:-help}" in
         change_config add
         ;;
     server)
-        configure_server_address
+        require_root || exit 1
+        acquire_manager_lock || exit 1
+        configure_server_address edit server_address
         ;;
     remove|delete)
         [[ $# -eq 2 ]] || { print_usage >&2; exit 2; }

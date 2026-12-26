@@ -107,7 +107,7 @@ Reinstall presets: debian13, windows10-iot-ltsc
 Run bash debiankit.sh reinstall --help for reinstallation options.
 Menu option 00 opens Reinstall OS: choose a system, cancel pending installation,
 or return to the main menu.
-Menu option 10 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
+Menu option 09 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
 Use gost.sh afterward for service management; DebianKit does not manage GOST services.
 EOF
 }

@@ -43,7 +43,7 @@ bash debiankit.sh --help
 
 ## GOST SOCKS5
 
-Menu option 10 installs GOST, creates the empty base configuration `/etc/gost/gost.yml`, and installs the standalone manager `/usr/local/sbin/gost.sh`. It does not create a SOCKS5 service or ask for credentials. GOST is downloaded from its official GitHub Release and verified with `checksums.txt`.
+Menu option `09. Install GOST` installs the verified official GOST package, creates an empty `/etc/gost/gost.yml` on first install, and installs the standalone manager `/usr/local/sbin/gost.sh`.
 
 After installation, use `gost.sh` directly:
 
@@ -58,7 +58,11 @@ gost.sh status
 gost.sh update
 ```
 
-`add` is interactive. It asks for the service name, port, username, UDP relay and password. Leave the username or password empty to generate random values. UDP is disabled by default. Configuration changes are backed up and rolled back if GOST cannot restart.
+`gost.sh add` first asks for a server address if none is saved. Enter a domain or IP, or press Enter to detect the public IPv4 address. Later nodes reuse `/etc/gost/server.conf`. Change it with `gost.sh server`.
+
+Leave the username or password blank to generate it. UDP is off by default. After a successful add, the manager displays the SOCKS5 link.
+
+Removing the last node stops GOST and keeps the server address. The next `gost.sh add` starts GOST again.
 
 `update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `09. Install GOST`.
 
