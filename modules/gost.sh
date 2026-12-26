@@ -3,12 +3,10 @@
 # DebianKit GOST manager. DebianKit installs this command once. After that,
 # service administration is performed here instead of through debiankit.sh.
 
-set -u
-
 readonly GOST_CONFIG_FILE="${GOST_CONFIG_FILE:-/etc/gost/gost.yml}"
 readonly GOST_SERVICE="gost"
 readonly GOST_LOCK_FILE="${GOST_LOCK_FILE:-/run/debiankit-gost.lock}"
-readonly GOST_MANAGER_PATH="${GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}"
+readonly GOST_SYSTEMD_DIR="${GOST_SYSTEMD_DIR:-/etc/systemd/system}"
 readonly GOST_SERVER_FILE="${GOST_SERVER_FILE:-/etc/gost/server.conf}"
 GOST_LOCK_FD=''
 
@@ -132,7 +130,7 @@ require_root() {
 }
 
 require_config() {
-    [[ -f "$GOST_CONFIG_FILE" && ! -L "$GOST_CONFIG_FILE" ]] || {
+    [[ -f "$GOST_CONFIG_FILE" && ! -L "$GOST_CONFIG_FILE" && ! -L "${GOST_CONFIG_FILE%/*}" ]] || {
         printf 'ERROR: GOST is not configured at %s.\n' "$GOST_CONFIG_FILE" >&2
         return 1
     }
@@ -146,17 +144,56 @@ require_tools() {
             return 1
         }
     done
+    /usr/bin/python3 -I -c 'import yaml' 2>/dev/null || {
+        printf 'ERROR: python3-yaml is required. Run DebianKit option 09.\n' >&2
+        return 1
+    }
 }
 
 secure_service_config() {
-    # The new installation uses GOST's official DynamicUser systemd unit.
-    # Its transient UID cannot own a persistent file, so keep the config root-owned.
+    local directory="$GOST_SYSTEMD_DIR/gost.service.d" dropin temporary
+    dropin="$directory/50-debiankit.conf"
+    require_config || return 1
+    [[ ! -L "$directory" && ! -L "$dropin" && ( ! -e "$dropin" || -f "$dropin" ) ]] || {
+        printf 'ERROR: unsafe GOST service override path.\n' >&2
+        return 1
+    }
+    [[ -d "$directory" ]] || install -d -m 0755 "$directory" || return 1
+    # systemd reads the root-only file and gives its DynamicUser a private copy.
+    temporary=$(mktemp "$directory/.credentials.XXXXXX") || return 1
+    if ! cat > "$temporary" <<'UNIT'
+[Service]
+ConfigurationDirectory=
+LoadCredential=gost.yml:/etc/gost/gost.yml
+ExecStart=
+ExecStart=/usr/bin/gost -C ${CREDENTIALS_DIRECTORY}/gost.yml
+UNIT
+    then
+        rm -f -- "$temporary"
+        return 1
+    fi
+    if cmp -s -- "$temporary" "$dropin"; then
+        rm -f -- "$temporary" || return 1
+    else
+        if ! chmod 0644 "$temporary" || ! mv -fT -- "$temporary" "$dropin"; then
+            rm -f -- "$temporary"
+            return 1
+        fi
+    fi
+    # Also retry a reload that previously failed after the drop-in was published.
+    systemctl daemon-reload || return 1
+    if [[ "$GOST_CONFIG_FILE" == /etc/gost/gost.yml ]]; then
+        # Older package units may have managed this directory as a dynamic UID.
+        chown root:root /etc/gost || return 1
+        chmod 0700 /etc/gost || return 1
+    fi
+    chmod 0600 "$GOST_CONFIG_FILE" || return 1
     chown root:root "$GOST_CONFIG_FILE" || return 1
-    chmod 0644 "$GOST_CONFIG_FILE"
 }
 
 acquire_manager_lock() {
     [[ -n "$GOST_LOCK_FD" ]] && return 0
+    [[ ! -L "$GOST_LOCK_FILE" && ( ! -e "$GOST_LOCK_FILE" || -f "$GOST_LOCK_FILE" ) ]] || return 1
     exec {GOST_LOCK_FD}>"$GOST_LOCK_FILE" || {
         printf 'ERROR: cannot create the GOST manager lock.\n' >&2
         return 1
@@ -167,41 +204,150 @@ acquire_manager_lock() {
     }
 }
 
-validate_configuration() {
-    require_config || return 1
-    require_tools || return 1
-    python3 - "$GOST_CONFIG_FILE" <<'PY'
+# Preserve the original YAML outside the edited item. Never print raw parser
+# exceptions: they include the offending line, which can contain credentials.
+gost_config() {
+    /usr/bin/python3 -I - "$GOST_CONFIG_FILE" "$@" <<'PY'
 import re
 import sys
+from pathlib import Path
+import yaml
 
-text = open(sys.argv[1], encoding="utf-8").read()
-lines = text.splitlines()
-if "services:" not in lines:
-    raise SystemExit("ERROR: configuration has no top-level services section")
-names = set()
-ports = set()
-for index, line in enumerate(lines):
-    if not line.startswith("- name:"):
-        continue
-    name = line.split(":", 1)[1].strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", name):
-        raise SystemExit(f"ERROR: invalid service name near line {index + 1}")
-    if name in names:
-        raise SystemExit(f"ERROR: duplicate service name: {name}")
-    names.add(name)
-    block = "\n".join(lines[index:index + 20])
-    port = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
-    if not port or not 1024 <= int(port.group(1)) <= 65535:
-        raise SystemExit(f"ERROR: invalid port for service: {name}")
-    if port.group(1) in ports:
-        raise SystemExit(f"ERROR: duplicate service port: {port.group(1)}")
-    ports.add(port.group(1))
-    if "type: socks5" not in block or "username:" not in block or "password:" not in block:
-        raise SystemExit(f"ERROR: incomplete SOCKS5 authentication for service: {name}")
-if not names:
-    raise SystemExit("ERROR: no SOCKS5 services are configured")
-print(f"Configuration is valid ({len(names)} service(s)).")
+source, action, *args = sys.argv[1:]
+def fail(message):
+    raise SystemExit("ERROR: " + message)
+
+class Loader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            fail("duplicate or merged YAML keys are unsupported")
+        return result
+
+def read(text):
+    data = yaml.load(text, Loader=Loader)
+    if not isinstance(data, dict) or "services" not in data:
+        fail("configuration has no top-level services section")
+    if data["services"] is None:
+        data["services"] = []
+    if not isinstance(data["services"], list):
+        fail("expected a YAML list of services")
+    return data
+
+def inspect(services):
+    rows = []
+    names, ports = set(), set()
+    for item in services:
+        if not isinstance(item, dict):
+            fail("unsupported service format")
+        name = str(item.get("name", ""))
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", name) or name in names:
+            fail("invalid or duplicate service name")
+        names.add(name)
+        addr = re.fullmatch(r"(?:[^:\s]+|\[[^\]]+\])?:(\d{1,5})", str(item.get("addr","")))
+        if not addr or not 1 <= int(addr[1]) <= 65535 or int(addr[1]) in ports:
+            fail("invalid or duplicate service port")
+        port = int(addr[1])
+        ports.add(port)
+        handler = item.get("handler") or {}
+        listener = item.get("listener") or {}
+        if not isinstance(handler,dict) or handler.get("type") != "socks5" or not isinstance(listener,dict) or listener.get("type") != "tcp":
+            fail("only SOCKS5 services with TCP listeners can be managed")
+        auth = handler.get("auth") or {}
+        if not isinstance(auth,dict) or not all(isinstance(auth.get(k),str) and auth[k] and auth[k].isprintable() for k in ("username","password")):
+            fail("incomplete or invalid SOCKS5 authentication")
+        metadata = handler.get("metadata") or {}
+        if not isinstance(metadata,dict):
+            fail("invalid handler metadata")
+        udp = str(metadata.get("udp",False)).lower() == "true"
+        rows.append((name,str(port),auth["username"],auth["password"],"yes" if udp else "no"))
+    return rows
+
+def edit(text, data):
+    target, name, port, user, secret_file, udp = args
+    if any(isinstance(tok,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken)) for tok in yaml.scan(text)):
+        fail("cannot safely edit YAML anchors or aliases")
+    doc = yaml.compose(text, Loader=yaml.SafeLoader)
+    key, seq = next((k,v) for k,v in doc.value if k.value == "services")
+    lines = text.splitlines(keepends=True)
+    services = data["services"]
+    start = key.start_mark.line
+    if doc.flow_style or not re.fullmatch(r"services:\s*(?:\[\s*\]\s*)?(?:#.*)?", lines[start].rstrip("\r\n")):
+        fail("unsupported services layout. No changes made.")
+    if services and (seq.flow_style or any(not isinstance(node,yaml.MappingNode) for node in seq.value)):
+        fail("unsupported service layout. No changes made.")
+    indent = seq.start_mark.column if services else 0
+    starts = [node.start_mark.line for node in seq.value] if services else []
+    if any(not lines[i].startswith(" "*indent+"- ") for i in starts):
+        fail("unsupported service indentation. No changes made.")
+    end = seq.end_mark.line if services else start+1
+    if services and seq.end_mark.index == len(text):
+        end = len(lines)
+    while end > start+1 and (not lines[end-1].strip() or lines[end-1].lstrip().startswith("#")):
+        end -= 1
+    if action == "remove":
+        matches = [i for i,item in enumerate(services) if isinstance(item,dict) and str(item.get("name",""))==name]
+        if not matches:
+            fail("service was not found")
+        if len(matches) != 1:
+            fail("duplicate service name")
+        idx = matches[0]
+        removed = services.pop(idx)
+        if (removed.get("handler") or {}).get("type") != "socks5":
+            fail("cannot remove an unmanaged service")
+        if idx+1 < len(starts):
+            end = starts[idx+1]
+        while end > starts[idx] and (not lines[end-1].strip() or lines[end-1].lstrip().startswith("#")):
+            end -= 1
+        del lines[starts[idx]:end]
+    else:
+        password = Path(secret_file).read_text(encoding="utf-8")
+        handler = {"type":"socks5","auth":{"username":user,"password":password}}
+        if udp == "yes":
+            handler["metadata"] = {"udp": True,"udpBufferSize":4096}
+        item = {"name": name,"addr": ":"+port,"handler":handler,"listener":{"type":"tcp"}}
+        if not services:
+            lines[start] = re.sub(r"^services:[ \t]*\[\s*\]", "services:", lines[start])
+        item_text = yaml.safe_dump([item],sort_keys=False,allow_unicode=True)
+        if not lines[end-1].endswith("\n"):
+            lines[end-1] += "\n"
+        lines.insert(end, "".join(" "*indent+line for line in item_text.splitlines(keepends=True)))
+        services.append(item)
+    result = "".join(lines)
+    if read(result) != data:
+        fail("could not preserve existing configuration. No changes made.")
+    rows = inspect(services)
+    Path(target).write_text(result,encoding="utf-8")
+    return rows
+
+try:
+    text = Path(source).read_text(encoding="utf-8")
+    data = read(text)
+    if action in ("add","remove"):
+        rows = edit(text,data)
+    else:
+        rows = inspect(data["services"])
+    if action == "list":
+        if not rows:
+            print("(no managed SOCKS5 services)")
+        else:
+            headers = ("NAME", "PORT", "USERNAME", "PASSWORD", "UDP")
+            if not sys.stdout.isatty():
+                rows = [(name,port,user,"[hidden]",udp) for name,port,user,_,udp in rows]
+            widths = [max(map(len,column)) for column in zip(headers,*rows)]
+            for row in [headers,tuple("-"*w for w in widths),*rows]:
+                print("  ".join(field.ljust(w) for field,w in zip(row,widths)))
+    elif action == "validate":
+        print(f"Configuration is valid ({len(rows)} service(s)).")
+    else:
+        print(" ".join(row[1] for row in rows))
+except (OSError, ValueError, TypeError, AttributeError, StopIteration, RecursionError, yaml.YAMLError):
+    fail("cannot safely parse or write GOST YAML. No changes made.")
 PY
+}
+
+validate_configuration() {
+    require_root && require_config && require_tools && gost_config validate
 }
 
 diagnose_gost() {
@@ -218,24 +364,75 @@ diagnose_gost() {
     [[ "$active" == yes ]] || return 1
 }
 
+gost_binary_version() {
+    local output
+    output=$(gost -V 2>/dev/null) || return 1
+    [[ "$output" =~ ^gost[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# An empty result means there is no package to roll back. Never treat a
+# half-configured package or a database error as a fresh installation.
+gost_package_version() {
+    local record status version architecture
+    record=$(dpkg-query -W -f='${db:Status-Status} ${Version} ${Architecture}' gost 2>/dev/null) || {
+        [[ $? == 1 ]] && return 0
+        return 1
+    }
+    read -r status version architecture <<< "$record"
+    case "$status" in
+        not-installed|config-files) return 0 ;;
+        installed)
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$architecture" == "$1" ]] || return 1
+            printf '%s\n' "$version" ;;
+        *) return 1 ;;
+    esac
+}
+
+download_gost_package() {
+    local directory=$1 version=$2 architecture=$3 asset base package expected actual
+    asset="gost_${version}_linux_${architecture}.deb"
+    base="https://github.com/go-gost/gost/releases/download/v$version"
+    package="$directory/$version.deb"
+    local -a fetch=(curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2)
+    if ! "${fetch[@]}" "$base/checksums.txt" -o "$directory/checksums.txt" ||
+       ! "${fetch[@]}" "$base/$asset" -o "$package"; then
+        printf 'ERROR: cannot download the official GOST %s package and checksums.\n' "$version" >&2
+        return 1
+    fi
+    expected=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1}' "$directory/checksums.txt") || return 1
+    actual=$(sha256sum "$package") || return 1
+    if [[ ! "$expected" =~ ^[a-fA-F0-9]{64}$ || "${actual%% *}" != "${expected,,}" ]]; then
+        printf 'ERROR: GOST %s package checksum verification failed.\n' "$version" >&2
+        return 1
+    fi
+    if [[ "$(dpkg-deb -f "$package" Package 2>/dev/null)" != gost ||
+          "$(dpkg-deb -f "$package" Architecture 2>/dev/null)" != "$architecture" ||
+          "$(dpkg-deb -f "$package" Version 2>/dev/null)" != "$version" ]]; then
+        printf 'ERROR: GOST %s package metadata is unexpected.\n' "$version" >&2
+        return 1
+    fi
+}
+
+gost_package_matches() {
+    [[ "$(gost_package_version "$2")" == "$1" && "$(gost_binary_version)" == "$1" ]]
+}
+
+configure_gost_deb() {
+    dpkg --configure gost >/dev/null 2>&1 && gost_package_matches "$1" "$2"
+}
+
 update_gost() (
-    local architecture version installed_version asset temp_dir expected_sha actual_sha package_name package_architecture
-    local old_active=no config_file="$GOST_CONFIG_FILE" config_present=no
+    local version installed_version temp_dir ports command_name
     require_root || return 1
     require_tools || return 1
-    for command_name in curl sha256sum dpkg-deb dpkg sed awk install; do
+    for command_name in curl sha256sum dpkg-deb dpkg dpkg-query sed awk install; do
         command -v "$command_name" >/dev/null 2>&1 || {
             printf 'ERROR: required command is missing: %s\n' "$command_name" >&2
             return 1
         }
     done
     acquire_manager_lock || return 1
-    case "$(uname -m)" in
-        x86_64|amd64) architecture=amd64 ;;
-        aarch64|arm64) architecture=arm64 ;;
-        *) printf 'ERROR: GOST Debian packages support amd64 and arm64.\n' >&2; return 1 ;;
-    esac
-    systemctl is-active --quiet "$GOST_SERVICE" && old_active=yes
     temp_dir=$(mktemp -d) || return 1
     trap 'rm -rf -- "$temp_dir"' EXIT
     curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
@@ -244,123 +441,240 @@ update_gost() (
     }
     version=$(sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$temp_dir/release.json" | head -n1)
     [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'ERROR: invalid GOST release tag.\n' >&2; return 1; }
-    installed_version=''
-    if command -v gost >/dev/null 2>&1; then
-        installed_version=$(gost -V 2>/dev/null | sed -nE 's/^gost[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)
-    fi
+    installed_version=$(gost_binary_version) || installed_version=''
     if [[ -n "$installed_version" ]] && dpkg --compare-versions "$installed_version" ge "${version#v}"; then
         printf 'GOST is already up to date (%s).\n' "$installed_version"
         return 0
     fi
-    asset="gost_${version#v}_linux_${architecture}.deb"
-    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-        "https://github.com/go-gost/gost/releases/download/$version/$asset" -o "$temp_dir/gost.deb" || {
-        printf 'ERROR: failed to download the official GOST package.\n' >&2; return 1;
-    }
-    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-        "https://github.com/go-gost/gost/releases/download/$version/checksums.txt" -o "$temp_dir/checksums.txt" || {
-        printf 'ERROR: failed to download the GOST checksum manifest.\n' >&2; return 1;
-    }
-    expected_sha=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1; exit}' "$temp_dir/checksums.txt")
-    [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]] || { printf 'ERROR: GOST checksum is missing.\n' >&2; return 1; }
-    actual_sha=$(sha256sum "$temp_dir/gost.deb" | awk '{print $1}')
-    [[ "$actual_sha" == "$expected_sha" ]] || { printf 'ERROR: GOST package checksum verification failed.\n' >&2; return 1; }
-    package_name=$(dpkg-deb -f "$temp_dir/gost.deb" Package 2>/dev/null) || return 1
-    package_architecture=$(dpkg-deb -f "$temp_dir/gost.deb" Architecture 2>/dev/null) || return 1
-    [[ "$package_name" == gost && "$package_architecture" == "$architecture" ]] || {
-        printf 'ERROR: GOST package metadata is unexpected.\n' >&2; return 1;
-    }
-    if [[ -f "$config_file" && ! -L "$config_file" ]]; then
-        config_present=yes
-        cp -a -- "$config_file" "$temp_dir/gost.yml.old" || return 1
-    fi
-    rollback_update() {
-        if [[ "$config_present" == yes ]]; then
-            install -m 0600 "$temp_dir/gost.yml.old" "$config_file" || true
-            secure_service_config || true
-        fi
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        if [[ "$old_active" == yes ]]; then
-            systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || true
-        else
-            systemctl stop "$GOST_SERVICE" >/dev/null 2>&1 || true
-        fi
-    }
-    dpkg --unpack "$temp_dir/gost.deb" >/dev/null 2>&1 || {
-        rollback_update
-        printf 'ERROR: failed to unpack GOST.\n' >&2
-        return 1
-    }
-    dpkg --configure gost >/dev/null 2>&1 || {
-        rollback_update
-        printf 'ERROR: failed to configure GOST.\n' >&2
-        return 1
-    }
-    systemctl daemon-reload >/dev/null 2>&1 || {
-        rollback_update
-        return 1
-    }
-    systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || {
-        rollback_update
-        printf 'ERROR: GOST failed to restart after update. Configuration was restored.\n' >&2
-        return 1
-    }
-    if ! systemctl is-active --quiet "$GOST_SERVICE"; then
-        rollback_update
-        printf 'ERROR: GOST is not active after update. Configuration was restored.\n' >&2
-        return 1
-    fi
+    ensure_gost_config || return 1
+    ports=$(gost_config ports) || return 1
+    apply_gost_change package "${version#v}" "$ports" "$ports" || return 1
     printf 'GOST updated to %s.\n' "$version"
 )
 
 list_services() {
-    require_root || return 1
-    require_config || return 1
-    command -v python3 >/dev/null 2>&1 || { printf 'ERROR: python3 is required.\n' >&2; return 1; }
-    python3 - "$GOST_CONFIG_FILE" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-lines = text.splitlines(keepends=True)
-services_index = next((i for i, line in enumerate(lines) if line.rstrip("\r\n") == "services:"), None)
-if services_index is None:
-    raise SystemExit("ERROR: configuration has no top-level services section")
-region_end = services_index + 1
-while region_end < len(lines):
-    line = lines[region_end]
-    if line.strip() and not line[:1].isspace() and not line.startswith("- name:"):
-        break
-    region_end += 1
-blocks = []
-starts = [i for i in range(services_index + 1, region_end) if lines[i].startswith("- name:")]
-for offset, start in enumerate(starts):
-    end = starts[offset + 1] if offset + 1 < len(starts) else region_end
-    blocks.append("".join(lines[start:end]))
-found = False
-rows = []
-for block in blocks:
-    name = re.search(r"(?m)^- name:\s*([A-Za-z0-9_.-]+)\s*$", block)
-    if not name:
-        continue
-    port = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
-    user = re.search(r"(?m)^\s+username:\s*['\"]?([^'\"\s]+)['\"]?\s*$", block)
-    password = re.search(r"(?m)^\s+password:\s*['\"]?([^'\"\s]+)['\"]?\s*$", block)
-    udp = bool(re.search(r"(?m)^\s+udp:\s*true\s*$", block, re.I))
-    rows.append((name.group(1), port.group(1) if port else '-', user.group(1) if user else '-', password.group(1) if password else '-', 'yes' if udp else 'no'))
-    found = True
-if not found:
-    print("(no managed SOCKS5 services)")
-else:
-    headers = ("NAME", "PORT", "USERNAME", "PASSWORD", "UDP")
-    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
-    print("  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))))
-    print("  ".join("-" * widths[i] for i in range(len(headers))))
-    for row in rows:
-        print("  ".join(row[i].ljust(widths[i]) for i in range(len(row))))
-PY
+    require_root && require_config && require_tools && gost_config list
 }
+
+# A simple systemd unit can be active before its listeners are bound.
+gost_wait_ready() {
+    local ports=$1 attempt pid previous='' listeners stable=0
+    for ((attempt=0; attempt<12; attempt++)); do
+        if systemctl is-active --quiet "$GOST_SERVICE" &&
+           pid=$(systemctl show --property=MainPID --value "$GOST_SERVICE") &&
+           [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+           listeners=$(ss -H -ltnp) &&
+           awk -v pid="$pid" -v ports="$ports" '
+               BEGIN { n=split(ports, wanted, " ") }
+               index($0, "pid=" pid ",") { sub(/^.*:/, "", $4); seen[$4]=1 }
+               END { for (i=1; i<=n; i++) if (!(wanted[i] in seen)) exit 1 }
+           ' <<< "$listeners"; then
+            if [[ "$pid" == "$previous" ]]; then
+                stable=$((stable+1))
+                (( stable < 2 )) || return 0
+            else
+                stable=0
+            fi
+            previous=$pid
+        else
+            previous=''
+        fi
+        sleep 0.5
+    done
+    printf 'ERROR: GOST did not keep all configured TCP ports open.\n' >&2
+    return 1
+}
+
+gost_stop() {
+    local state
+    systemctl stop "$GOST_SERVICE" &&
+        state=$(systemctl show --property=ActiveState --value "$GOST_SERVICE") &&
+        [[ "$state" == inactive ]]
+}
+
+gost_set_enabled() {
+    if [[ "$1" == yes ]]; then
+        systemctl enable "$GOST_SERVICE" >/dev/null && systemctl is-enabled --quiet "$GOST_SERVICE"
+    else
+        local state
+        systemctl disable "$GOST_SERVICE" >/dev/null || return 1
+        state=$(systemctl is-enabled "$GOST_SERVICE" 2>/dev/null) || :
+        [[ "$state" == disabled ]]
+    fi
+}
+
+gost_start_checked() {
+    # A previous crash loop can leave the unit rate-limited after a repair.
+    if systemctl is-failed --quiet "$GOST_SERVICE"; then
+        systemctl reset-failed "$GOST_SERVICE" || return 1
+    fi
+    systemctl restart "$GOST_SERVICE" && gost_wait_ready "$1"
+}
+
+gost_restart() {
+    local ports=$1
+    if [[ -z "$ports" ]]; then
+        gost_stop && gost_set_enabled no
+    else
+        gost_start_checked "$ports" && gost_set_enabled yes
+    fi
+}
+
+ensure_gost_config() {
+    local directory="${GOST_CONFIG_FILE%/*}"
+    [[ "$GOST_CONFIG_FILE" == /* && ! -L "$directory" && ! -L "$GOST_CONFIG_FILE" ]] || {
+        printf 'ERROR: unsafe GOST configuration path.\n' >&2
+        return 1
+    }
+    if [[ ! -e "$GOST_CONFIG_FILE" ]]; then
+        [[ -d "$directory" ]] || install -d -m 0755 "$directory" || return 1
+        (umask 077; set -C; printf 'services:\n' > "$GOST_CONFIG_FILE") || return 1
+    fi
+    require_config
+}
+
+# Both entry points use one transaction. Keep the verified old package outside
+# the caller's temporary directory so a failed recovery can be retried offline.
+apply_gost_change() (
+    local operation=$1 target=$2 ports=$3 old_ports=$4 resume=${5:-no}
+    local old_active=no old_enabled=no changed=no committed=no backup
+    local packages='' previous='' architecture=''
+    umask 077
+    secure_service_config || return 1
+    backup=$(mktemp "${GOST_CONFIG_FILE%/*}/.gost.yml.backup.XXXXXX") || return 1
+    # shellcheck disable=SC2329
+    finish_gost_change() {
+        local status=$? restored=yes
+        trap - EXIT INT TERM HUP
+        if [[ "$changed" == yes && "$committed" == no ]]; then
+            if [[ -n "$previous" ]]; then
+                if dpkg --unpack "$packages/$previous.deb" >/dev/null 2>&1 &&
+                   configure_gost_deb "$previous" "$architecture"; then
+                    printf 'Restored GOST package %s.\n' "$previous" >&2
+                else
+                    printf 'ERROR: could not restore GOST package %s.\n' "$previous" >&2
+                    restored=no
+                fi
+            fi
+            if ! cmp -s -- "$backup" "$GOST_CONFIG_FILE"; then
+                if mv -fT -- "$backup" "$GOST_CONFIG_FILE"; then
+                    printf 'The previous configuration was restored.\n' >&2
+                else
+                    printf 'ERROR: configuration recovery failed. Backup retained at %s\n' "$backup" >&2
+                    backup=''
+                    restored=no
+                fi
+            else
+                printf 'The configuration is unchanged.\n' >&2
+            fi
+            if [[ "$operation" == package ]]; then secure_service_config || restored=no; fi
+            if [[ "$restored" != yes ]]; then
+                # Never start the unverified package or a damaged configuration.
+                gost_stop || :
+            elif [[ "$old_active" == yes ]]; then
+                if [[ -n "$old_ports" ]]; then
+                    gost_start_checked "$old_ports" || restored=no
+                else
+                    systemctl start "$GOST_SERVICE" || restored=no
+                fi
+            else
+                gost_stop || restored=no
+            fi
+            if [[ "$restored" != yes && -n "$previous" ]]; then
+                # A broken installation must not be launched at the next boot.
+                gost_set_enabled no || :
+            else
+                gost_set_enabled "$old_enabled" || restored=no
+            fi
+            if [[ "$restored" != yes ]]; then
+                printf 'ERROR: could not restore the previous service state. Check gost.service.\n' >&2
+                if [[ -n "$previous" ]]; then
+                    printf 'Recovery package retained at %s/%s.deb\n' "$packages" "$previous" >&2
+                    packages=''
+                    if [[ -f "$backup" ]]; then
+                        printf 'Configuration backup retained at %s\n' "$backup" >&2
+                        backup=''
+                    fi
+                fi
+            fi
+        fi
+        if [[ -n "$packages" ]]; then rm -rf -- "$packages"; fi
+        if [[ -n "$backup" ]]; then rm -f -- "$backup"; fi
+        return "$status"
+    }
+    trap finish_gost_change EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if [[ "$operation" == package ]]; then
+        architecture=$(dpkg --print-architecture) || return 1
+        case "$architecture" in
+            amd64|arm64) ;;
+            *) printf 'ERROR: GOST Debian packages support amd64 and arm64.\n' >&2; return 1 ;;
+        esac
+        previous=$(gost_package_version "$architecture") || {
+            printf 'ERROR: cannot determine a recoverable GOST package version. Check dpkg first.\n' >&2
+            return 1
+        }
+        if [[ -z "$previous" && ( -e /usr/bin/gost || -n "$(gost_binary_version)" ) ]]; then
+            printf 'ERROR: the current GOST binary is not managed by dpkg. Cannot guarantee rollback.\n' >&2
+            return 1
+        fi
+        packages=$(mktemp -d "${GOST_CONFIG_FILE%/*}/.gost.recovery.XXXXXX") || return 1
+        download_gost_package "$packages" "$target" "$architecture" || return 1
+        if [[ -n "$previous" && "$previous" != "$target" ]]; then
+            printf 'Preparing rollback package for GOST %s...\n' "$previous"
+            download_gost_package "$packages" "$previous" "$architecture" || {
+                printf 'ERROR: rollback package unavailable. GOST was not replaced.\n' >&2
+                return 1
+            }
+        fi
+        local current
+        if ! current=$(gost_package_version "$architecture") || [[ "$current" != "$previous" ]]; then
+            printf 'ERROR: GOST package state changed during download. Try again.\n' >&2
+            return 1
+        fi
+    fi
+    systemctl is-active --quiet "$GOST_SERVICE" && old_active=yes
+    systemctl is-enabled --quiet "$GOST_SERVICE" 2>/dev/null && old_enabled=yes
+    cp -- "$GOST_CONFIG_FILE" "$backup" || return 1
+    changed=yes
+    if [[ "$operation" == package ]]; then
+        if ! dpkg --unpack "$packages/$target.deb" >/dev/null 2>&1; then
+            # dpkg may have refused the operation before writing anything (e.g. a locked database).
+            if [[ -n "$previous" ]] && gost_package_matches "$previous" "$architecture" &&
+               cmp -s -- "$backup" "$GOST_CONFIG_FILE"; then
+                changed=no
+            fi
+            printf 'ERROR: failed to unpack GOST %s. Check dpkg and available disk space.\n' "$target" >&2
+            return 1
+        fi
+        if ! configure_gost_deb "$target" "$architecture"; then
+            printf 'ERROR: failed to install or verify GOST %s.\n' "$target" >&2
+            return 1
+        fi
+        if ! cmp -s -- "$backup" "$GOST_CONFIG_FILE"; then
+            printf 'ERROR: package installation changed the GOST configuration.\n' >&2
+            return 1
+        fi
+        secure_service_config || return 1
+        if [[ -z "$ports" || "$old_active" == yes || "$resume" == yes ]]; then
+            gost_restart "$ports" || return 1
+        else
+            gost_stop && gost_set_enabled "$old_enabled" || return 1
+        fi
+    elif [[ "$operation" == resume ]]; then
+        gost_restart "$ports" || return 1
+    elif [[ -z "$ports" ]]; then
+        # Keep the original file until stopping and disabling both succeed.
+        gost_restart '' || return 1
+        mv -fT -- "$target" "$GOST_CONFIG_FILE" || return 1
+    else
+        mv -fT -- "$target" "$GOST_CONFIG_FILE" || return 1
+        gost_restart "$ports" || return 1
+    fi
+    committed=yes
+)
 
 validate_value() {
     local label="$1" value="$2" pattern="$3"
@@ -370,26 +684,15 @@ validate_value() {
     }
 }
 
-change_config() {
-    local operation="$1" name="${2:-}" port="${3:-}" username="${4:-}" password=''
-    local directory temporary backup secret_file server_address remaining
+change_config() (
+    local operation="$1" name="${2:-}" port='' username='' password=''
+    local directory secret_file server_address ports old_ports generated=no
     require_root || return 1
     require_tools || return 1
-    if [[ "$operation" != add ]]; then
+    acquire_manager_lock || return 1
+    if [[ "$operation" != add || -e "$GOST_CONFIG_FILE" || -L "$GOST_CONFIG_FILE" ]]; then
         require_config || return 1
     fi
-    acquire_manager_lock || return 1
-    if [[ ! -d "$(dirname -- "$GOST_CONFIG_FILE")" ]]; then
-        [[ "$operation" == add ]] || {
-            printf 'ERROR: GOST configuration directory does not exist.\n' >&2
-            return 1
-        }
-        install -d -m 0755 "$(dirname -- "$GOST_CONFIG_FILE")" || return 1
-    fi
-    [[ -w "$(dirname -- "$GOST_CONFIG_FILE")" ]] || {
-        printf 'ERROR: GOST configuration directory is not writable.\n' >&2
-        return 1
-    }
 
     if [[ "$operation" == add ]]; then
         configure_server_address add server_address || return 1
@@ -399,6 +702,7 @@ change_config() {
         read -r -p 'SOCKS5 port [1080]: ' port || return 1
         port=${port:-1080}
         validate_value 'port' "$port" '^[0-9]{1,5}$' || return 1
+        port=$((10#$port))
         (( port >= 1024 && port <= 65535 )) || { printf 'ERROR: port must be between 1024 and 65535.\n' >&2; return 1; }
         read -r -p 'SOCKS5 username [Enter = generate]: ' username || return 1
         if [[ -z "$username" ]]; then
@@ -417,7 +721,7 @@ change_config() {
         printf '\n'
         if [[ -z "$password" ]]; then
             password=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
-            printf 'Generated password: %s\n' "$password"
+            generated=yes
         fi
         validate_value 'password' "$password" '^[A-Za-z0-9_.@%+-]{8,128}$' || return 1
         if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:|\])$port$"; then
@@ -428,120 +732,28 @@ change_config() {
         validate_value 'service name' "$name" '^[A-Za-z0-9_.-]{1,32}$' || return 1
     fi
 
-    directory=$(dirname -- "$GOST_CONFIG_FILE")
-    if [[ ! -e "$GOST_CONFIG_FILE" ]]; then
-        printf 'services:\n' > "$GOST_CONFIG_FILE" || return 1
-        chmod 0644 "$GOST_CONFIG_FILE" || return 1
-    fi
-    temporary=$(mktemp "$directory/.gost.yml.XXXXXX") || return 1
-    backup=$(mktemp "$directory/.gost.yml.backup.XXXXXX") || { rm -f -- "$temporary"; return 1; }
-    secret_file=$(mktemp "$directory/.gost.secret.XXXXXX") || { rm -f -- "$temporary" "$backup"; return 1; }
-    chmod 0600 "$secret_file" || { rm -f -- "$temporary" "$backup" "$secret_file"; return 1; }
-    printf '%s' "$password" > "$secret_file" || { rm -f -- "$temporary" "$backup" "$secret_file"; return 1; }
-    cleanup_manager_files() { rm -f -- "$temporary" "$backup" "$secret_file"; }
-    trap cleanup_manager_files RETURN
-    cp -- "$GOST_CONFIG_FILE" "$backup" || return 1
-
-    remaining=$(python3 - "$GOST_CONFIG_FILE" "$temporary" "$operation" "$name" "$port" "$username" "$secret_file" "${udp_enabled:-no}" <<'PY'
-import re
-import sys
-
-source, target, operation, name, port, username, password_file, udp_enabled = sys.argv[1:]
-password = open(password_file, encoding="utf-8").read()
-text = open(source, encoding="utf-8").read()
-lines = text.splitlines(keepends=True)
-services_index = next((i for i, line in enumerate(lines) if line.rstrip("\r\n") == "services:"), None)
-if services_index is None:
-    raise SystemExit("ERROR: configuration has no top-level services section")
-region_end = services_index + 1
-while region_end < len(lines):
-    line = lines[region_end]
-    if line.strip() and not line[:1].isspace() and not line.startswith("- name:"):
-        break
-    region_end += 1
-starts = [i for i in range(services_index + 1, region_end) if lines[i].startswith("- name:")]
-blocks = []
-for offset, start in enumerate(starts):
-    end = starts[offset + 1] if offset + 1 < len(starts) else region_end
-    blocks.append("".join(lines[start:end]))
-header = "".join(lines[:services_index + 1])
-suffix = "".join(lines[region_end:])
-records = []
-for block in blocks:
-    match = re.search(r"(?m)^- name:\s*([A-Za-z0-9_.-]+)\s*$", block)
-    if not match:
-        raise SystemExit("ERROR: configuration contains an invalid service name")
-    service_name = match.group(1)
-    address = re.search(r"(?m)^\s+addr:\s*:(\d+)\s*$", block)
-    records.append((service_name, address.group(1) if address else "", block))
-
-if operation == "add":
-    if any(item[0] == name for item in records):
-        raise SystemExit("ERROR: a service with that name already exists")
-    if any(item[1] == port for item in records):
-        raise SystemExit("ERROR: a service with that port already exists")
-    udp = "    metadata:\n      udp: true\n      udpBufferSize: 4096\n" if udp_enabled == "yes" else ""
-    records.append((name, port, f"""- name: {name}
-  addr: :{port}
-  handler:
-    type: socks5
-    auth:
-      username: '{username}'
-      password: '{password}'
-{udp}  listener:
-    type: tcp
-"""))
-elif operation == "remove":
-    before = len(records)
-    records = [item for item in records if item[0] != name]
-    if len(records) == before:
-        raise SystemExit("ERROR: service was not found")
-
-services = "".join(item[2].rstrip("\r\n") + "\n" for item in records)
-with open(target, "w", encoding="utf-8") as output:
-    output.write(header + services + suffix)
-print(len(records))
-PY
-    ) || return 1
-    if [[ "$remaining" == 0 ]]; then
-        # Keep the original configuration in place until GOST has stopped.
-        local was_active=no state
-        systemctl is-active --quiet "$GOST_SERVICE" && was_active=yes
-        if ! systemctl stop "$GOST_SERVICE" ||
-           ! state=$(systemctl show --property=ActiveState --value "$GOST_SERVICE") ||
-           [[ "$state" != inactive ]]; then
-            printf 'ERROR: could not confirm GOST stopped. The configuration is unchanged.\n' >&2
-        elif ! mv -fT -- "$temporary" "$GOST_CONFIG_FILE"; then
-            printf 'ERROR: could not remove the last service. The configuration is unchanged.\n' >&2
-        else
-            printf 'Last SOCKS5 service removed. GOST stopped.\n'
-            return 0
+    ensure_gost_config || return 1
+    old_ports=$(gost_config ports) || return 1
+    umask 077
+    directory=$(mktemp -d "${GOST_CONFIG_FILE%/*}/.gost.change.XXXXXX") || return 1
+    trap 'rm -rf -- "$directory"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    secret_file=$directory/password
+    printf '%s' "$password" > "$secret_file" || return 1
+    ports=$(gost_config "$operation" "$directory/new" "$name" "$port" "$username" "$secret_file" "${udp_enabled:-no}") || return 1
+    apply_gost_change "$operation" "$directory/new" "$ports" "$old_ports" || return 1
+    if [[ -z "$ports" ]]; then
+        printf 'Last SOCKS5 service removed. GOST stopped and disabled.\n'
+    else
+        printf 'GOST configuration updated successfully.\n'
+        if [[ "$operation" == add && -t 1 ]]; then
+            if [[ "$generated" == yes ]]; then printf 'Generated password: %s\n' "$password"; fi
+            print_socks5_link "$server_address"
         fi
-        if [[ "$was_active" == yes ]] && ! systemctl start "$GOST_SERVICE"; then
-            printf 'ERROR: could not start GOST with the original configuration.\n' >&2
-        fi
-        return 1
     fi
-    chmod 0644 "$temporary" || return 1
-    mv -fT -- "$temporary" "$GOST_CONFIG_FILE" || return 1
-    secure_service_config || {
-        cp -a -- "$backup" "$GOST_CONFIG_FILE"
-        secure_service_config || true
-        printf 'ERROR: could not set GOST configuration ownership for gost.service.\n' >&2
-        return 1
-    }
-    if ! systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || ! systemctl is-active --quiet "$GOST_SERVICE"; then
-        cp -a -- "$backup" "$GOST_CONFIG_FILE"
-        secure_service_config || true
-        systemctl restart "$GOST_SERVICE" >/dev/null 2>&1 || true
-        printf 'ERROR: GOST failed to reload. The previous configuration was restored.\n' >&2
-        return 1
-    fi
-    printf 'GOST configuration updated successfully.\n'
-    if [[ "$operation" == add ]]; then
-        print_socks5_link "$server_address"
-    fi
-}
+)
 
 show_gost_version() {
     require_root || return 1
@@ -553,6 +765,10 @@ show_gost_version() {
     fi
 }
 
+# DebianKit sources this file in its installation subshell to use the same
+# permissions, service checks and rollback as the installed manager.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+set -u
 case "${1:-help}" in
     list)
         list_services
@@ -575,9 +791,12 @@ case "${1:-help}" in
         case "$1" in
             status) systemctl status "$GOST_SERVICE" --no-pager ;;
             restart)
+                require_tools || exit 1
+                acquire_manager_lock || exit 1
                 require_config || exit 1
+                ports=$(gost_config ports) || exit 1
                 secure_service_config || exit 1
-                systemctl "$1" "$GOST_SERVICE" ;;
+                gost_restart "$ports" ;;
         esac
         ;;
     validate)

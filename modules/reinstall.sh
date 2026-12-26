@@ -30,9 +30,9 @@ DEBIAN_LOCALE=en_US.UTF-8 KEYMAP=us INPUT_LOCALE=0409:00000409
 WINDOWS_FILENAME='en-us_windows_10_iot_enterprise_ltsc_2021_x64_dvd_257ad90f.iso'
 WINDOWS_SHA256='a0334f31ea7a3e6932b9ad7206608248f0bd40698bfb8fc65f14fc5e4976c160'
 DRY_RUN=no DISK='' DISK_PTUUID='' DISK_BYTES='' BOOT_MODE=''
-NETWORK_MODE=auto NIC='' MAC='' ADDRESS='' GATEWAY='' DNS='' NETMASK=''
+NETWORK_MODE=auto NIC='' MAC='' ADDRESS='' GATEWAY='' DNS='' DNS_EXPLICIT=no NETMASK=''
 HOSTNAME_VALUE='' SSH_PORT=22 RDP_PORT=3389 WEB_PORT=8080 WEB_PORT_SET=no WEB_TOKEN='' SSH_KEY_FILE='' ISO_URL=''
-CUSTOM_ISO_SHA256='' ISO_SOURCE=ntriver WINDOWS_ISO_OPTION=no
+CUSTOM_ISO_SHA256='' ISO_SOURCE=ntriver WINDOWS_ISO_OPTION=no ISO_BYTES=''
 PASSWORD_HASH='' WINDOWS_PASSWORD='' GENERATED_PASSWORD='' VIRTIO=no WORK_DIR='' PREPARING=no
 GRUB_CONFIG='' GRUB_ENV='' GRUB_MKCONFIG='' GRUB_REBOOT='' GRUB_EDITENV='' GRUB_PROBE=''
 REINSTALL_LOCK_FD=''
@@ -79,7 +79,7 @@ Usage:
 
 Options:
   --lang CODE                 Default en-us; other languages require a custom --url
-  --disk /dev/sda             Explicit target disk (default: current root disk)
+  --disk /dev/sda             Require this disk to match the current system disk
   --network auto|dhcp|static  Default: infer from the active IPv4 interface
   --address IPv4/PREFIX       Static address (default: current address)
   --gateway IPv4             Static gateway (default: current gateway)
@@ -103,6 +103,7 @@ The previous preset name windows10-ltsc remains an alias for windows10-iot-ltsc.
 Run on an x86_64 Linux server with GRUB and BIOS or UEFI (Secure Boot off).
 Debian uses its official network installer. Windows uses an Alpine RAM
 environment, original Microsoft ISO, and Fedora VirtIO drivers when needed.
+Windows needs RAM for the entire ISO plus at least 1.5 GiB of workspace.
 Passwords are requested interactively; Enter generates a password shown once on the terminal.
 Preparation changes the boot configuration. Reboot manually to install.
 Installation erases every partition on the selected disk.
@@ -272,7 +273,7 @@ parse_args() {
                     --network) NETWORK_MODE="$value" ;;
                     --address) ADDRESS="$value" ;;
                     --gateway) GATEWAY="$value" ;;
-                    --dns) DNS="$value" ;;
+                    --dns) DNS="$value"; DNS_EXPLICIT=yes ;;
                     --hostname) HOSTNAME_VALUE="$value" ;;
                     --ssh-port) SSH_PORT="$value" ;;
                     --ssh-key) SSH_KEY_FILE="$value" ;;
@@ -335,6 +336,8 @@ show_configuration() {
     if [[ "$NETWORK_MODE" == static ]]; then
         ui_field 'IPv4:' "${ADDRESS:-Not specified}"
         ui_field 'Gateway:' "${GATEWAY:-Not specified}"
+    fi
+    if [[ "$NETWORK_MODE" == static || "$DNS_EXPLICIT" == yes ]]; then
         ui_field 'DNS:' "${DNS:-Use current system DNS}"
     fi
     ui_field 'Hostname:' "$HOSTNAME_VALUE"
@@ -366,7 +369,7 @@ show_ready() {
     ui_section 'Ready to reboot'
     printf 'Preparation completed. Installation has not started.\n'
     if [[ "$INSTALLER" == windows ]]; then
-        printf 'The full Windows ISO will be verified after reboot, before disk erasure.\n'
+        printf 'After reboot, the full Windows ISO will be cached in RAM and verified before disk erasure.\n'
     fi
     show_generated_password
     if [[ "$INSTALLER" == debian ]]; then
@@ -461,27 +464,35 @@ check_runtime() {
     find_grub
 }
 
-detect_disk() {
-    local root_source candidate type
-    if [[ -z "$DISK" ]]; then
-        root_source=$(findmnt -nro SOURCE /)
-        [[ "$root_source" == /dev/* ]] || fail 'Cannot determine root block device; specify --disk.'
-        local -a disks=()
-        while read -r candidate type; do
-            [[ "$type" != disk ]] || disks+=("$candidate")
-        done < <(lsblk -snrpo NAME,TYPE "$root_source")
-        (( ${#disks[@]} == 1 )) || fail 'Root spans multiple disks; automatic selection is unsupported.'
-        DISK="${disks[0]}"
-    fi
-    DISK=$(readlink -f "$DISK")
-    [[ -b "$DISK" && "$(lsblk -dnro TYPE "$DISK")" == disk ]] || fail 'Target must be a whole block disk.'
-    local boot_disk_count=0 boot_disk='' boot_device
-    boot_device=$(findmnt -nro SOURCE -T "$GRUB_ENV")
+filesystem_disk() {
+    local source devices candidate type disk=''
+    source=$(findmnt -nro SOURCE -T "$1") || return 1
+    [[ "$source" == /dev/* && "$source" != *$'\n'* ]] || return 1
+    devices=$(lsblk -snrpo NAME,TYPE -- "$source") || return 1
     while read -r candidate type; do
-        if [[ "$type" == disk ]]; then boot_disk="$candidate"; boot_disk_count=$((boot_disk_count + 1)); fi
-    done < <(lsblk -snrpo NAME,TYPE "$boot_device")
-    [[ "$boot_disk_count" -eq 1 && "$DISK" == "$boot_disk" ]] ||
-        fail 'The selected disk must contain the current GRUB boot filesystem.'
+        [[ "$type" == disk ]] || continue
+        [[ -z "$disk" ]] || return 1
+        disk=$candidate
+    done <<< "$devices"
+    [[ -n "$disk" ]] || return 1
+    readlink -f -- "$disk"
+}
+
+detect_disk() {
+    local root_disk boot_disk esp_disk
+    root_disk=$(filesystem_disk /) || fail 'Cannot identify a unique disk for the root filesystem.'
+    boot_disk=$(filesystem_disk "$GRUB_ENV") || fail 'Cannot identify a unique GRUB boot disk.'
+    [[ "$root_disk" == "$boot_disk" ]] || fail 'Root and GRUB boot files must be on the same disk.'
+    if [[ "$BOOT_MODE" == efi && -d /boot/efi ]]; then
+        esp_disk=$(filesystem_disk /boot/efi) || fail 'Cannot identify the EFI boot filesystem disk.'
+        [[ "$esp_disk" == "$root_disk" ]] || fail 'The EFI boot filesystem must be on the system disk.'
+    fi
+    if [[ -n "$DISK" ]]; then
+        DISK=$(readlink -f -- "$DISK") || fail 'Cannot resolve the requested disk.'
+        [[ "$DISK" == "$root_disk" ]] || fail 'The requested disk is not the current system disk.'
+    fi
+    DISK=$root_disk
+    [[ -b "$DISK" && "$(lsblk -dnro TYPE "$DISK")" == disk ]] || fail 'Target must be a whole block disk.'
     DISK_PTUUID=$(blkid -s PTUUID -o value "$DISK")
     [[ "$DISK_PTUUID" =~ ^[a-fA-F0-9-]+$ ]] || fail 'Target disk needs an existing partition-table ID.'
     DISK_BYTES=$(lsblk -bdnro SIZE "$DISK")
@@ -493,7 +504,7 @@ detect_disk() {
     if [[ "$INSTALLER" == windows ]]; then minimum_disk=51539607552; minimum_memory=2097152
     else minimum_disk=4294967296; minimum_memory=524288; fi
     (( DISK_BYTES >= minimum_disk && memory_kib >= minimum_memory )) ||
-        fail 'Minimum resources: Debian 512 MiB RAM / 4 GiB disk; Windows 2 GiB RAM / 48 GiB disk.'
+        fail 'Minimum resources: Debian 512 MiB RAM / 4 GiB disk; Windows 48 GiB disk and enough RAM for the ISO plus 1.5 GiB (at least 2 GiB).'
 }
 
 detect_network() {
@@ -517,16 +528,20 @@ detect_network() {
         if grep -qw dynamic <<< "$address_line"; then NETWORK_MODE=dhcp
         else NETWORK_MODE=static; fi
     fi
-    current_dns=$(awk '$1=="nameserver" && $2 !~ /^127\./ && $2 !~ /:/ {print $2}' /etc/resolv.conf | paste -sd,)
-    if [[ -z "$current_dns" ]] && command -v resolvectl >/dev/null; then
-        current_dns=$(resolvectl dns "$NIC" 2>/dev/null | sed 's/^[^:]*: //' | tr ' ' ',')
+    if [[ -z "$DNS" ]]; then
+        current_dns=$(read_resolver_file /etc/resolv.conf)
+        if [[ -z "$current_dns" ]] && command -v resolvectl >/dev/null; then
+            if current_dns=$(resolvectl dns "$NIC" 2>/dev/null); then
+                current_dns=$(filter_ipv4_dns "${current_dns#*: }")
+            else
+                current_dns=''
+            fi
+        fi
+        if [[ -z "$current_dns" ]]; then
+            current_dns=$(read_resolver_file /run/systemd/resolve/resolv.conf)
+        fi
+        DNS=${current_dns:-1.1.1.1,8.8.8.8}
     fi
-    # Ignore IPv6 and local resolver stubs; this version configures IPv4 only.
-    current_dns=$(filter_ipv4_dns "$current_dns")
-    if [[ -z "$current_dns" && -r /run/systemd/resolve/resolv.conf ]]; then
-        current_dns=$(filter_ipv4_dns "$(awk '$1=="nameserver" {print $2}' /run/systemd/resolve/resolv.conf | paste -sd,)")
-    fi
-    DNS="${DNS:-${current_dns:-1.1.1.1,8.8.8.8}}"
     validate_network
     local vendor_file
     for vendor_file in /sys/bus/pci/devices/*/vendor; do
@@ -538,6 +553,13 @@ detect_network() {
             fail 'AWS, Google gVNIC and Xen Windows drivers are not implemented in this independent version.'
         fi
     fi
+}
+
+read_resolver_file() {
+    local values
+    [[ -r "$1" ]] || return 0
+    values=$(awk '$1=="nameserver" {print $2}' "$1" 2>/dev/null) || return 0
+    filter_ipv4_dns "$values"
 }
 
 filter_ipv4_dns() {
@@ -660,8 +682,10 @@ try:
         subprocess.run(curl + ['--max-filesize', '1048576', '--range', '0-0', '-D', str(headers),
                               url, '-o', str(body)], capture_output=True, check=True)
         header = headers.read_text().replace('\r', '')
-        if body.stat().st_size != 1 or not re.search(r'^content-range:\s*bytes 0-0/\d+\s*$', header, re.M | re.I):
+        sizes = re.findall(r'^content-range:[ \t]*bytes 0-0/([1-9][0-9]{0,10})[ \t]*$', header, re.M | re.I)
+        if body.stat().st_size != 1 or len(sizes) != 1:
             raise ValueError('ISO source does not support HTTPS byte-range access.')
+    Path(destination + '.size').write_text(sizes[0] + '\n')
     Path(destination).write_text(url + '\n')
 except (ValueError, TypeError, AttributeError, KeyError, OSError, subprocess.CalledProcessError):
     # Do not expose signed URLs or server response bodies in error output.
@@ -677,6 +701,13 @@ resolve_iso() {
     python3 "$WORK_DIR/resolve-iso.py" "$ISO_SOURCE" "$value" "$WORK_DIR/iso-url" "$WINDOWS_SHA256" ||
         fail 'ISO source check failed. No boot entry was created.'
     ISO_URL=$(cat "$WORK_DIR/iso-url")
+    ISO_BYTES=$(cat "$WORK_DIR/iso-url.size")
+    (( ISO_BYTES <= 12 * 1024**3 )) || fail 'The Windows ISO exceeds the 12 GiB installation partition.'
+    local memory_kib required_mib
+    memory_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    required_mib=$(( (ISO_BYTES + 1048575) / 1048576 + 1536 ))
+    (( memory_kib >= required_mib * 1024 )) ||
+        fail "Windows needs at least $required_mib MiB RAM for this ISO and staging. No boot entry was created."
 }
 
 pack_initrd() {
@@ -1130,6 +1161,7 @@ NETWORK_MODE='$NETWORK_MODE'
 ADDRESS='$ADDRESS'
 GATEWAY='$GATEWAY'
 DNS='$DNS'
+DNS_EXPLICIT='$DNS_EXPLICIT'
 EOF
     cat > "$directory/reinstall/configure-network.sh" <<'SH'
 #!/bin/sh
@@ -1170,7 +1202,11 @@ trap 'rm -f "$config"' EXIT
 chmod 0644 "$config"
 if [ -f /etc/network/interfaces ]; then cp -p /etc/network/interfaces /etc/network/interfaces.before-firstboot; fi
 mv -f "$config" /etc/network/interfaces
-if [ "$NETWORK_MODE" = static ]; then
+if [ "$NETWORK_MODE" = static ] || [ "$DNS_EXPLICIT" = yes ]; then
+    if [ "$NETWORK_MODE" = dhcp ]; then
+        mkdir -p /etc/dhcp
+        printf '\nsupersede domain-name-servers %s;\n' "$DNS" >> /etc/dhcp/dhclient.conf
+    fi
     # ifupdown alone does not apply dns-nameservers without resolvconf.
     rm -f /etc/resolv.conf
     for resolver in $(printf '%s' "$DNS" | tr ',' ' '); do printf 'nameserver %s\n' "$resolver"; done > /etc/resolv.conf
@@ -1273,6 +1309,8 @@ d-i netcfg/get_gateway string $GATEWAY
 d-i netcfg/get_nameservers string ${DNS//,/ }
 d-i netcfg/confirm_static boolean true
 EOF
+    elif [[ "$DNS_EXPLICIT" == yes ]]; then
+        printf 'd-i netcfg/get_nameservers string %s\n' "${DNS//,/ }" >> "$directory/preseed.cfg"
     fi
     cat > "$directory/reinstall/select-disk.sh" <<EOF
 #!/bin/sh
@@ -1281,7 +1319,8 @@ expected='$DISK_PTUUID'
 expected_bytes='$DISK_BYTES'
 matched=''
 count=0
-for disk in \$(list-devices disk); do
+disks=\$(list-devices disk) || disks=''
+for disk in \$disks; do
     id=\$(blkid -s PTUUID -o value "\$disk" 2>/dev/null || true)
     sectors=\$(cat "/sys/class/block/\${disk##*/}/size" 2>/dev/null || true)
     if [ "\$id" = "\$expected" ] && [ -n "\$sectors" ] && [ "\$((sectors * 512))" = "\$expected_bytes" ]; then matched="\$disk"; count=\$((count + 1)); fi
@@ -1434,12 +1473,18 @@ write_winpe_command() {
 setlocal EnableExtensions EnableDelayedExpansion
 wpeinit
 for /r X:\reinstall-drivers %%I in (*.inf) do drvload "%%I" >nul 2>&1
+set "expected=STAGE_DISK_TAG_PLACEHOLDER"
 set "media="
 for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-  if exist %%D:\reinstall.tag if exist %%D:\setup.exe set "media=%%D:"
+  if exist %%D:\reinstall.tag if exist %%D:\setup.exe (
+    findstr /i /l /x /c:"%expected%" %%D:\reinstall.tag >nul
+    if not errorlevel 1 (
+      if defined media goto failed
+      set "media=%%D:"
+    )
+  )
 )
 if not defined media goto failed
-set /p expected=<"%media%\reinstall.tag"
 set "diskid="
 set /a matches=0
 >X:\disklist.txt echo list disk
@@ -1469,7 +1514,7 @@ exit /b
 >>X:\diskprobe.txt echo exit
 diskpart /s X:\diskprobe.txt >X:\diskinfo.txt
 if errorlevel 1 exit /b 1
-findstr /i /c:"%expected%" X:\diskinfo.txt >nul
+findstr /i /l /e /c:" %expected%" /c:"{%expected%}" X:\diskinfo.txt >nul
 if not errorlevel 1 (
   set "diskid=%~1"
   set /a matches+=1
@@ -1503,6 +1548,12 @@ Set-NetIPInterface -InterfaceIndex \$adapter.ifIndex -AddressFamily IPv4 -Dhcp D
 Get-NetIPAddress -InterfaceIndex \$adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:\$false -ErrorAction SilentlyContinue
 New-NetIPAddress -InterfaceIndex \$adapter.ifIndex -IPAddress '${ADDRESS%/*}' -PrefixLength '${ADDRESS#*/}' -DefaultGateway '$GATEWAY' | Out-Null
 EOF
+    else
+        cat >> "$directory/reinstall-firstboot.ps1" <<'PS'
+Set-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -Dhcp Enabled
+PS
+    fi
+    if [[ "$NETWORK_MODE" == static || "$DNS_EXPLICIT" == yes ]]; then
         # Generate an explicit PowerShell array rather than a single combined DNS string.
         python3 - "$directory/reinstall-firstboot.ps1" "$DNS" <<'PY'
 from pathlib import Path
@@ -1513,7 +1564,6 @@ p.write_text('\n'.join(lines)+'\n')
 PY
     else
         cat >> "$directory/reinstall-firstboot.ps1" <<'PS'
-Set-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -Dhcp Enabled
 Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses
 PS
     fi
@@ -1565,7 +1615,7 @@ prepare_windows() {
     progress_step 2 'Build installation configuration'
     for assignment in \
         "DISK_PTUUID=$DISK_PTUUID" "DISK_BYTES=$DISK_BYTES" "BOOT_MODE=$BOOT_MODE" \
-        "ISO_URL=$ISO_URL" "ISO_SOURCE=$ISO_SOURCE" "WINDOWS_FILENAME=$WINDOWS_FILENAME" \
+        "ISO_URL=$ISO_URL" "ISO_SOURCE=$ISO_SOURCE" "ISO_BYTES=$ISO_BYTES" "WINDOWS_FILENAME=$WINDOWS_FILENAME" \
         "LANGUAGE=$LANGUAGE" "MAC=$MAC" "NETWORK_MODE=$NETWORK_MODE" "ADDRESS=$ADDRESS" \
         "GATEWAY=$GATEWAY" "DNS=$DNS" "SSH_PORT=$SSH_PORT" "VIRTIO=$VIRTIO" \
         "WINDOWS_SHA256=$WINDOWS_SHA256" "ALPINE_BASE=$ALPINE_BASE" "VIRTIO_BASE=$VIRTIO_BASE"; do
@@ -1623,7 +1673,7 @@ stop() { printf 'STOPPED: %s\n' "$1"; exit 1; }
 if [[ "$BOOT_MODE" == bios ]] && (( DISK_BYTES > 2199023255552 )); then
     stop 'Windows BIOS installation supports disks up to 2 TiB. Use UEFI for larger disks.'
 fi
-for tool in qemu-nbd wimlib-imagex mkfs.ntfs mkfs.fat parted partprobe lsblk blkid sfdisk python3; do
+for tool in curl sha256sum wimlib-imagex mkfs.ntfs mkfs.fat parted partprobe lsblk blkid sfdisk python3; do
     command -v "$tool" >/dev/null || stop 'Required installation tool is missing.'
 done
 if [[ "$BOOT_MODE" == efi ]]; then
@@ -1635,30 +1685,53 @@ if [[ "$BOOT_MODE" == efi ]]; then
 else
     if ! command -v grub-install >/dev/null || ! command -v cpio >/dev/null; then stop 'BIOS boot tools are missing.'; fi
 fi
-modprobe nbd nbds_max=2 max_part=0
 modprobe fuse
 mdev -s
-mkdir -p /media/windows /media/virtio /reinstall/drivers
-printf 'Opening original Windows ISO over HTTPS...\n'
+mkdir -p /media/windows /media/iso-cache /reinstall/drivers
+# Use a separate tmpfs so the Alpine root's size limit does not cap the ISO.
+# No swap or data on the target disk may back the installation media.
+if [[ ! "$ISO_BYTES" =~ ^[1-9][0-9]{0,10}$ ]] || (( ISO_BYTES > 12 * 1024**3 )); then
+    stop 'Invalid Windows ISO size.'
+fi
+if [[ -e /proc/swaps ]]; then
+    awk 'NR > 1 {exit 1}' /proc/swaps || stop 'Active swap is unsafe for Windows staging.'
+fi
+available_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+(( available_kib * 1024 >= ISO_BYTES + 1024**3 )) ||
+    stop 'Insufficient available RAM to cache the entire ISO and prepare WinPE.'
+mount -t tmpfs -o "size=$ISO_BYTES,mode=0700,nosuid,nodev,noexec" tmpfs /media/iso-cache ||
+    stop 'Cannot allocate a RAM filesystem for the ISO.'
+[[ "$(findmnt -nro FSTYPE /media/iso-cache)" == tmpfs ]] || stop 'The ISO cache is not in RAM.'
+iso=/media/iso-cache/windows.iso
 if [[ "$ISO_SOURCE" == ntriver ]]; then
     printf 'Refreshing NTriver temporary download URL...\n'
     python3 /reinstall/resolve-iso.py ntriver "$WINDOWS_FILENAME" /reinstall/iso-url "$WINDOWS_SHA256"
     ISO_URL=$(cat /reinstall/iso-url)
+    [[ "$(cat /reinstall/iso-url.size)" == "$ISO_BYTES" ]] || stop 'The Windows ISO size has changed.'
 fi
-qemu-nbd --fork --read-only --format raw --connect /dev/nbd0 "$ISO_URL" >/dev/null 2>&1 || stop 'ISO does not support HTTPS byte-range access.'
-printf 'Verifying the entire ISO SHA-256 before modifying any physical disk...\n'
-actual=$(sha256sum /dev/nbd0); actual="${actual%% *}"
+printf 'Downloading the full Windows ISO into RAM...\n'
+curl -q -4 -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+    --speed-time 90 --speed-limit 1024 --max-filesize "$ISO_BYTES" "$ISO_URL" -o "$iso" 2>/dev/null ||
+    stop 'Cannot cache the full Windows ISO. Check network access and available RAM.'
+unset ISO_URL
+[[ "$(stat -c %s "$iso")" == "$ISO_BYTES" ]] || stop 'Incomplete Windows ISO download.'
+printf 'Verifying the cached ISO SHA-256 before modifying any physical disk...\n'
+actual=$(sha256sum "$iso"); actual="${actual%% *}"
 [[ "$actual" == "$WINDOWS_SHA256" ]] || stop 'ISO hash differs from the configured IoT LTSC 2021 media hash.'
-mount -o ro /dev/nbd0 /media/windows
+mount -o loop,ro "$iso" /media/windows
 image=/media/windows/sources/install.wim
 [[ -f "$image" ]] || image=/media/windows/sources/install.esd
-[[ -f "$image" && -f /media/windows/sources/boot.wim ]] || stop 'Windows installation files are missing.'
+[[ -s "$image" && -s /media/windows/setup.exe && -s /media/windows/sources/boot.wim ]] ||
+    stop 'Windows installation files are missing.'
 wimlib-imagex info "$image" --xml > /reinstall/image.xml
 index=$(python3 /reinstall/select-image.py /reinstall/image.xml "$LANGUAGE")
 if [[ "$VIRTIO" == yes ]]; then
     printf 'Preparing signed VirtIO storage/network drivers from Fedora...\n'
-    qemu-nbd --fork --read-only --format raw --connect /dev/nbd1 "$VIRTIO_BASE/virtio-win.iso" >/dev/null 2>&1
-    mount -o ro /dev/nbd1 /media/virtio
+    modprobe nbd nbds_max=1 max_part=0
+    mdev -s
+    mkdir -p /media/virtio
+    qemu-nbd --fork --read-only --format raw --connect /dev/nbd0 "$VIRTIO_BASE/virtio-win.iso" >/dev/null 2>&1
+    mount -o ro /dev/nbd0 /media/virtio
     found=no
     for family in viostor vioscsi NetKVM Balloon pvpanic viorng vioserial; do
         source_dir="/media/virtio/$family/w10/amd64"
@@ -1670,7 +1743,7 @@ if [[ "$VIRTIO" == yes ]]; then
     done
     [[ "$found" == yes && -d /reinstall/drivers/NetKVM ]] || stop 'Compatible Windows 10 VirtIO drivers were not found.'
     umount /media/virtio
-    qemu-nbd --disconnect /dev/nbd1 >/dev/null
+    qemu-nbd --disconnect /dev/nbd0 >/dev/null
 fi
 if [[ "$BOOT_MODE" == bios ]]; then
     curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
@@ -1678,6 +1751,14 @@ if [[ "$BOOT_MODE" == bios ]]; then
     [[ -s /reinstall/wimboot ]] || stop 'WinPE boot loader is missing.'
 fi
 # Keep all personalized WinPE files in RAM until validation is complete.
+available_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+free_kib=$(df -Pk /reinstall/ | awk 'NR == 2 {print $4}')
+boot_bytes=$(stat -c %s /media/windows/sources/boot.wim)
+(( free_kib * 1024 >= boot_bytes + 128 * 1024**2 && available_kib * 1024 >= boot_bytes + 384 * 1024**2 )) ||
+    stop 'Insufficient space in RAM to customize WinPE.'
+identity=$(cat /proc/sys/kernel/random/uuid)
+if [[ "$BOOT_MODE" == bios ]]; then identity="${identity:0:8}"; fi
+sed -i "s/STAGE_DISK_TAG_PLACEHOLDER/$identity/g" /reinstall/reinstall.cmd /reinstall/firstboot/reinstall-firstboot.ps1
 python3 - /reinstall/unattend.xml "$index" <<'PY'
 from pathlib import Path
 import sys
@@ -1685,32 +1766,65 @@ p=Path(sys.argv[1]); p.write_text(p.read_text().replace('IMAGE_INDEX_PLACEHOLDER
 PY
 printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, "/c X:\\Windows\\System32\\reinstall.cmd"\r\n' > /reinstall/winpeshl.ini
 cp /media/windows/sources/boot.wim /reinstall/boot.wim
-wimlib-imagex update /reinstall/boot.wim 2 \
-    --command 'add /reinstall/reinstall.cmd /Windows/System32/reinstall.cmd' \
-    --command 'add /reinstall/winpeshl.ini /Windows/System32/winpeshl.ini' \
-    --command 'add /reinstall/unattend.xml /reinstall.xml' \
-    --command 'add /reinstall/drivers /reinstall-drivers'
+wimlib-imagex update /reinstall/boot.wim 2 <<'WIM'
+add /reinstall/reinstall.cmd /Windows/System32/reinstall.cmd
+add /reinstall/winpeshl.ini /Windows/System32/winpeshl.ini
+add /reinstall/unattend.xml /reinstall.xml
+add /reinstall/drivers /reinstall-drivers
+WIM
+
+# Account for the patched WIM and boot copies, including the BIOS cpio archive.
+python3 - "$BOOT_MODE" <<'PY'
+from pathlib import Path
+import sys
+
+media = Path('/media/windows/')
+patched = Path('/reinstall/boot.wim')
+mib = 1024**2
+
+def size(path):
+    if path.is_symlink():
+        sys.exit('STOPPED: Invalid Windows media file.')
+    if path.is_dir():
+        return sum(size(child) for child in path.iterdir())
+    if not path.is_file():
+        sys.exit('STOPPED: Invalid Windows media file.')
+    return (path.stat().st_size + 4095) // 4096 * 4096
+
+boot = media / 'boot'
+if not (boot / 'boot.sdi').is_file() or not any((boot / name).is_file() for name in ('bcd', 'BCD')):
+    sys.exit('STOPPED: Windows boot files are missing.')
+needed = size(media) + max(0, size(patched) - size(media / 'sources/boot.wim')) + size(Path('/reinstall/firstboot'))
+if sys.argv[1] == 'efi':
+    if not (media / 'efi/boot/bootx64.efi').is_file():
+        sys.exit('STOPPED: Windows EFI boot loader is missing.')
+    if size(media / 'efi') + size(boot) + size(patched) > (2048 - 64) * mib:
+        sys.exit('STOPPED: WinPE exceeds the EFI partition capacity.')
+else:
+    if not (media / 'bootmgr').is_file():
+        sys.exit('STOPPED: Windows BIOS boot loader is missing.')
+    bcd = boot / ('bcd' if (boot / 'bcd').is_file() else 'BCD')
+    needed += size(patched) + size(media / 'bootmgr') + size(bcd) + size(boot / 'boot.sdi') + size(Path('/reinstall/wimboot'))
+if needed > (12288 - 128) * mib:
+    sys.exit('STOPPED: Windows setup files exceed the installation partition capacity.')
+PY
 
 printf 'Locating target disk by its original partition-table ID and size...\n'
 disk='' matches=0
+inventory=$(lsblk -dnpo NAME,TYPE) || stop 'Cannot enumerate target disks.'
 while read -r candidate type; do
     [[ "$type" == disk ]] || continue
     id=$(blkid -s PTUUID -o value "$candidate" 2>/dev/null || true)
     if [[ "$id" == "$DISK_PTUUID" && "$(lsblk -bdnro SIZE "$candidate")" == "$DISK_BYTES" ]]; then
         disk="$candidate"; matches=$((matches + 1))
     fi
-done < <(lsblk -dnpo NAME,TYPE)
+done <<< "$inventory"
 (( matches == 1 )) || stop 'Target disk was not identified uniquely.'
+devices=$(lsblk -nrpo NAME "$disk") || stop 'Cannot enumerate target disk partitions.'
+[[ -n "$devices" ]] || stop 'Target disk disappeared before partitioning.'
 while read -r device; do
     if findmnt -rn -S "$device" >/dev/null; then stop 'A target-disk filesystem is still mounted.'; fi
-done < <(lsblk -nrpo NAME "$disk")
-identity=$(cat /proc/sys/kernel/random/uuid)
-if [[ "$BOOT_MODE" == bios ]]; then identity="${identity:0:8}"; fi
-python3 - /reinstall/firstboot/reinstall-firstboot.ps1 "$identity" <<'PY'
-from pathlib import Path
-import sys
-p=Path(sys.argv[1]); p.write_text(p.read_text().replace('STAGE_DISK_TAG_PLACEHOLDER',sys.argv[2]))
-PY
+done <<< "$devices"
 
 printf 'Validation finished. Erasing selected disk %s and creating Windows partitions...\n' "$disk"
 if [[ "$BOOT_MODE" == efi ]]; then
@@ -1767,7 +1881,9 @@ else
     grub-install --target=i386-pc --boot-directory=/media/install/boot "$disk"
     mkdir -p /reinstall/winpe
     ln -s /media/install/bootmgr /reinstall/winpe/bootmgr
-    ln -s /media/install/boot/BCD /reinstall/winpe/BCD
+    bcd=/media/install/boot/bcd
+    [[ -f "$bcd" ]] || bcd=/media/install/boot/BCD
+    ln -s "$bcd" /reinstall/winpe/BCD
     ln -s /media/install/boot/boot.sdi /reinstall/winpe/boot.sdi
     ln -s /reinstall/boot.wim /reinstall/winpe/boot.wim
     (cd /reinstall/winpe && find . -print0 | cpio --null --dereference -o -H newc) > /media/install/boot/winpe.cpio
@@ -1782,8 +1898,7 @@ menuentry 'Install Windows' {
 EOF
 fi
 sync
-umount /media/install /media/windows
-qemu-nbd --disconnect /dev/nbd0 >/dev/null
+umount /media/install /media/windows /media/iso-cache
 printf 'Windows Setup is ready. Rebooting into WinPE...\n'
 reboot -f
 STAGE

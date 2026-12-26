@@ -207,10 +207,10 @@ debian_sources_are_current() {
 }
 
 refresh_debian_package_lists() {
-    local output
+    local output detail="${1:-Source files were kept.}"
     output=$(mktemp "${TMPDIR:-/tmp}/debiankit-apt-update.XXXXXX") || return 1
     if ! apt-get -o APT::Update::Error-Mode=any update > "$output" 2>&1; then
-        log ERROR "Failed to update package lists. Source files were kept. See $output"
+        log ERROR "Failed to update package lists. $detail See $output"
         return 1
     fi
     rm -f "$output"
@@ -219,7 +219,9 @@ refresh_debian_package_lists() {
 
 # Select the running Debian release; stage and back up all affected source files.
 update_debian_sources() (
-    local release_info os_id version codename components apt_dir=/etc/apt
+    local release_info os_id version codename components apt_dir=/etc/apt lock
+    exec {lock}< "$apt_dir" || return 1
+    flock -n "$lock" || { log ERROR 'Another repository change is in progress.'; return 1; }
     local transaction='' committed=no path relative temporary='' status index restore_failed=no uri suite
     local -a changed=() installed=()
     # shellcheck disable=SC1091 # Read the target systems release metadata.
@@ -398,79 +400,44 @@ init_user() {
     return 0
 }
 
-# Install BBR
-install_bbr() {
-    log "INFO" "Installing BBR (TCP Congestion Control)..."
-
-    # Check if already enabled
-    local current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
-    if [[ "$current_cc" == "bbr" ]]; then
-        log "SUCCESS" "BBR is already enabled"
-        sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null || true
-        return 0
-    fi
-
-    # Check kernel version
-    local kernel_version=$(uname -r | cut -d. -f1-2)
-    local kernel_major=$(echo "$kernel_version" | cut -d. -f1)
-    local kernel_minor=$(echo "$kernel_version" | cut -d. -f2)
-
-    log "INFO" "Current kernel version: $(uname -r)"
-
-    if [[ $kernel_major -lt 4 ]] || [[ $kernel_major -eq 4 && $kernel_minor -lt 9 ]]; then
-        log "ERROR" "Kernel $(uname -r) does not support BBR (requires 4.9+)"
+# Apply only our settings and persist them even if BBR was enabled manually.
+install_bbr() (
+    local sysctl_file=/etc/sysctl.d/99-debiankit-bbr.conf
+    local module_file=/etc/modules-load.d/debiankit-bbr.conf
+    local path available staging previous_cc previous_qdisc
+    log INFO 'Configuring BBR...'
+    for path in "$sysctl_file" "$module_file"; do
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+            log ERROR "Expected a regular file at $path"
+            return 1
+        fi
+        mkdir -p -- "${path%/*}" || return 1
+    done
+    available=$(sysctl -n net.ipv4.tcp_available_congestion_control) || return 1
+    if [[ " $available " != *' bbr '* ]] && ! modprobe tcp_bbr; then
+        log ERROR 'The current kernel cannot load TCP BBR.'
         return 1
     fi
-
-    # Load BBR module
-    log "INFO" "Loading tcp_bbr module..."
-    if modprobe tcp_bbr 2>/dev/null; then
-        log "SUCCESS" "tcp_bbr module loaded"
-    else
-        log "ERROR" "Failed to load tcp_bbr module"
+    previous_cc=$(sysctl -n net.ipv4.tcp_congestion_control) || return 1
+    previous_qdisc=$(sysctl -n net.core.default_qdisc) || return 1
+    staging=$(mktemp -d /etc/sysctl.d/.debiankit-bbr.XXXXXX) || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    printf 'tcp_bbr\n' > "$staging/module" || return 1
+    printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > "$staging/sysctl" || return 1
+    chmod 0644 "$staging/module" "$staging/sysctl" || return 1
+    verify_bbr() {
+        sysctl -p "$sysctl_file" >/dev/null &&
+            [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == bbr &&
+               "$(sysctl -n net.core.default_qdisc)" == fq ]]
+    }
+    if ! apply_staged_files verify_bbr "$staging/module" "$module_file" "$staging/sysctl" "$sysctl_file"; then
+        sysctl -w "net.core.default_qdisc=$previous_qdisc" "net.ipv4.tcp_congestion_control=$previous_cc" >/dev/null ||
+            log ERROR 'Could not restore the previous runtime TCP settings.'
+        log ERROR 'Failed to apply persistent BBR settings.'
         return 1
     fi
-
-    # Ensure module loads on boot
-    if ! grep -q "^tcp_bbr$" /etc/modules 2>/dev/null; then
-        echo "tcp_bbr" >> /etc/modules
-        log "INFO" "Added tcp_bbr to /etc/modules"
-    fi
-
-    # Configure sysctl
-    if ! grep -q "net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf; then
-        log "INFO" "Configuring sysctl settings..."
-        cat >> /etc/sysctl.conf << 'EOF'
-
-# BBR TCP Congestion Control Configuration
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-EOF
-        log "SUCCESS" "BBR configuration written to /etc/sysctl.conf"
-    else
-        log "INFO" "BBR configuration already exists in /etc/sysctl.conf"
-    fi
-
-    # Apply settings
-    if sysctl -p > /dev/null 2>&1; then
-        log "SUCCESS" "Sysctl settings applied"
-    else
-        log "WARN" "Failed to apply some sysctl settings"
-    fi
-
-    # Verify installation
-    sleep 1
-    current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
-    if [[ "$current_cc" == "bbr" ]]; then
-        log "SUCCESS" "BBR installed and enabled successfully"
-        log "INFO" "Available congestion control algorithms:"
-        sysctl net.ipv4.tcp_available_congestion_control
-        return 0
-    else
-        log "ERROR" "BBR installation completed but not active (current: $current_cc)"
-        return 1
-    fi
-}
+    log SUCCESS 'BBR is active and configured for boot.'
+)
 
 install_docker() {
     local choice
@@ -487,109 +454,183 @@ install_docker() {
     done
 }
 
-configure_docker_repository() (
-    local source_file="/etc/apt/sources.list.d/docker.sources"
-    local legacy_source_file="/etc/apt/sources.list.d/docker.list"
-    local key_file="/etc/apt/keyrings/docker.asc" debian_version transaction='' committed=no
-    local legacy_is_docker=no source_backup key_backup legacy_backup
-    if [[ ! -r /etc/os-release ]]; then
-        log "ERROR" "Cannot determine the current Debian release"
-        return 1
-    fi
-
-    debian_version=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
-    if [[ -z "$debian_version" ]]; then
-        log "ERROR" "Cannot determine the current Debian codename"
-        return 1
-    fi
-
-    install -m 0755 -d /etc/apt/keyrings || return 1
-    transaction=$(mktemp -d /etc/apt/.debiankit-docker.XXXXXX) || return 1
-
-    restore_docker_repository() {
-        local status=$?
-        trap - EXIT INT TERM
-        if [[ "$committed" != yes ]]; then
-            if [[ -n "$source_backup" && -e "$source_backup" ]]; then rm -f "$source_file"; cp -a "$source_backup" "$source_file"; else rm -f "$source_file"; fi
-            if [[ -n "$key_backup" && -e "$key_backup" ]]; then rm -f "$key_file"; cp -a "$key_backup" "$key_file"; else rm -f "$key_file"; fi
-            if [[ "$legacy_is_docker" == yes ]]; then
-                if [[ -n "$legacy_backup" && -e "$legacy_backup" ]]; then rm -f "$legacy_source_file"; cp -a "$legacy_backup" "$legacy_source_file"; fi
+# Each pair is a staged file and its destination. An empty source means removal.
+# Keep each backup on the destination filesystem so restoration is a rename.
+apply_staged_files() (
+    local verify=$1 src dst work i committed=no applied_count=0
+    local -a paths=() file_stages=() remove=()
+    shift
+    finish_staged_files() {
+        local status=$? failed=no
+        trap - EXIT INT TERM HUP
+        for ((i=${#paths[@]}-1; i>=0; i--)); do
+            work=${file_stages[i]}
+            dst=${paths[i]}
+            if [[ "$committed" == no && $i -lt $applied_count ]]; then
+                if [[ -f "$work/old" ]]; then
+                    if ! mv -fT -- "$work/old" "$dst"; then
+                        log ERROR "Could not restore $dst. Backup retained at $work/old"
+                        failed=yes
+                        continue
+                    fi
+                elif ! rm -f -- "$dst"; then
+                    log ERROR "Could not remove newly created file $dst"
+                    failed=yes
+                fi
             fi
+            rm -rf -- "$work" || log WARN "Cannot remove the staging directory $work"
+        done
+        if [[ "$committed" == no && $applied_count -gt 0 && "$failed" == no ]]; then
+            log WARN 'Previous configuration files were restored.'
         fi
-        rm -rf -- "$transaction"
         return "$status"
     }
-    trap restore_docker_repository EXIT
+    trap finish_staged_files EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-
-    if [[ -e "$source_file" || -L "$source_file" ]]; then
-        [[ -f "$source_file" && ! -L "$source_file" ]] || { log ERROR "$source_file must be a regular file."; return 1; }
-        source_backup="$transaction/source"
-        cp -a "$source_file" "$source_backup" || return 1
-    fi
-    if [[ -e "$key_file" || -L "$key_file" ]]; then
-        [[ -f "$key_file" && ! -L "$key_file" ]] || { log ERROR "$key_file must be a regular file."; return 1; }
-        key_backup="$transaction/key"
-        cp -a "$key_file" "$key_backup" || return 1
-    fi
-
-    if [[ -e "$legacy_source_file" || -L "$legacy_source_file" ]]; then
-        [[ -f "$legacy_source_file" && ! -L "$legacy_source_file" ]] || { log ERROR "$legacy_source_file must be a regular file."; return 1; }
-        if grep -q 'download\.docker\.com/linux/debian' "$legacy_source_file"; then
-            legacy_is_docker=yes
-            legacy_backup="$transaction/legacy"
-            cp -a "$legacy_source_file" "$legacy_backup" || return 1
-        fi
-    fi
-
-    if [[ ! -f "$key_file" ]]; then
-        log "INFO" "Adding Docker GPG key..."
-        if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-            https://download.docker.com/linux/debian/gpg -o "$transaction/key.new" 2>/dev/null &&
-            gpg --show-keys "$transaction/key.new" > /dev/null 2>&1; then
-            chmod a+r "$transaction/key.new"
-            log "SUCCESS" "Docker GPG key added"
-        else
-            log "ERROR" "Failed to download Docker GPG key"
+    trap 'exit 129' HUP
+    while (( $# )); do
+        src=$1; dst=$2; shift 2
+        if [[ -L "$dst" || -L "${dst%/*}" || ( -e "$dst" && ! -f "$dst" ) ]]; then
+            log ERROR "Unsafe configuration path: $dst"
             return 1
         fi
-    else
-        cp -a "$key_file" "$transaction/key.new" || return 1
-    fi
-
-    if [[ -f "$source_file" && "$legacy_is_docker" != yes ]] &&
-       grep -Fxq "Types: deb" "$source_file" &&
-       grep -Fxq "URIs: https://download.docker.com/linux/debian" "$source_file" &&
-       grep -Fxq "Suites: $debian_version" "$source_file" &&
-       grep -Fxq "Components: stable" "$source_file" &&
-       grep -Fxq "Signed-By: $key_file" "$source_file"; then
-        apt-get -o APT::Update::Error-Mode=any update > "$transaction/apt-update.log" 2>&1 || {
-            log ERROR "Docker repository is valid, but APT update failed. See $transaction/apt-update.log"; return 1;
-        }
-        committed=yes
-        log "INFO" "Docker repository already matches Debian $debian_version"
-    else
-        cat > "$transaction/source.new" << EOF
-Types: deb
-URIs: https://download.docker.com/linux/debian
-Suites: $debian_version
-Components: stable
-Architectures: $(dpkg --print-architecture)
-Signed-By: $key_file
-EOF
-        if ! install -m 0644 "$transaction/key.new" "$key_file" ||
-           ! install -m 0644 "$transaction/source.new" "$source_file"; then
-            log ERROR 'Failed to stage the Docker repository.'; return 1
+        if [[ -z "$src" && ! -e "$dst" ]]; then continue; fi
+        if [[ -n "$src" && -f "$dst" ]] && cmp -s -- "$src" "$dst" &&
+           [[ "$(stat -c '%a:%u:%g' "$src")" == "$(stat -c '%a:%u:%g' "$dst")" ]]; then
+            continue
         fi
-        if [[ "$legacy_is_docker" == yes ]]; then rm -f "$legacy_source_file" || return 1; fi
-        apt-get -o APT::Update::Error-Mode=any update > "$transaction/apt-update.log" 2>&1 || {
-            log ERROR "Failed to validate the Docker repository. Previous files were restored. See $transaction/apt-update.log"; return 1;
-        }
-        committed=yes
-        log "SUCCESS" "Docker repository configured for Debian $debian_version"
-    fi
+        work=$(mktemp -d "${dst%/*}/.debiankit.XXXXXX") || return 1
+        file_stages+=("$work"); paths+=("$dst")
+        if [[ -f "$dst" ]]; then cp -p -- "$dst" "$work/old" || return 1; fi
+        if [[ -n "$src" ]]; then
+            cp -p -- "$src" "$work/new" || return 1
+            remove+=(no)
+        else
+            remove+=(yes)
+        fi
+    done
+    for i in "${!paths[@]}"; do
+        applied_count=$((i+1))
+        if [[ "${remove[i]}" == yes ]]; then
+            rm -f -- "${paths[i]}" || return 1
+        else
+            mv -fT -- "${file_stages[i]}/new" "${paths[i]}" || return 1
+        fi
+    done
+    "$verify" || return 1
+    committed=yes
 )
+
+repository_key_matches() {
+    local metadata
+    metadata=$(gpg --batch --show-keys --with-fingerprint --with-colons "$1" 2>/dev/null) || return 1
+    awk -F: -v expected="$2" '
+        $1 == "pub" { keys++; primary=1; next }
+        primary && $1 == "fpr" { if ($10 == expected) matches++; primary=0 }
+        END { exit !(keys == 1 && matches == 1) }
+    ' <<< "$metadata"
+}
+
+configure_vendor_repository() (
+    local vendor=$1 apt_dir=/etc/apt key uri key_url fingerprint suite arch='' legacy_key=''
+    local source legacy work path lock
+    local -a changes=()
+    case "$vendor" in
+        docker)
+            key="$apt_dir/keyrings/docker.asc"
+            uri=https://download.docker.com/linux/debian
+            key_url=$uri/gpg
+            fingerprint=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+            # shellcheck disable=SC1091
+            suite=$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}") || return 1
+            [[ -n "$suite" ]] || { log ERROR 'Cannot determine the Debian codename.'; return 1; }
+            arch=$(dpkg --print-architecture) || return 1
+            ;;
+        influxdata)
+            key="$apt_dir/keyrings/influxdata-archive.gpg"
+            legacy_key="$apt_dir/trusted.gpg.d/influxdata-archive.gpg"
+            uri=https://repos.influxdata.com/debian
+            key_url=https://repos.influxdata.com/influxdata-archive.key
+            fingerprint=24C975CBA61A024EE1B631787C3D57159FC2F927
+            suite=stable
+            ;;
+        *) return 1 ;;
+    esac
+    source="$apt_dir/sources.list.d/$vendor.sources"
+    legacy="$apt_dir/sources.list.d/$vendor.list"
+    exec {lock}< "$apt_dir" || return 1
+    flock -n "$lock" || { log ERROR 'Another repository change is in progress.'; return 1; }
+    for path in "$source" "$legacy" "$key" "$legacy_key"; do
+        [[ -n "$path" ]] || continue
+        if [[ -L "$path" || -L "${path%/*}" || ( -e "$path" && ! -f "$path" ) ]]; then
+            log ERROR "Unsafe repository path: $path"
+            return 1
+        fi
+    done
+    mkdir -p "$apt_dir/keyrings" "$apt_dir/sources.list.d" || return 1
+    work=$(mktemp -d "$apt_dir/.debiankit-$vendor.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    if [[ -s "$source" ]] && ! awk -v uri="$uri" '
+        /^#/ || /^[[:space:]]*$/ { next }
+        tolower($1) == "uris:" { sub(/\/$/, "", $2); if ($2 != uri || NF != 2 || ++count > 1) exit 1 }
+        /^[[:space:]]/ { exit 1 }
+        END { if (count != 1) exit 1 }
+    ' "$source"; then
+        log ERROR "Cannot safely replace a mixed or unrecognized repository file: $source"
+        return 1
+    fi
+    if [[ -f "$key" ]] && repository_key_matches "$key" "$fingerprint"; then
+        cp -- "$key" "$work/key" || return 1
+    else
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
+           "$key_url" -o "$work/download" || ! repository_key_matches "$work/download" "$fingerprint"; then
+            log ERROR "Could not download and verify the $vendor repository key."
+            return 1
+        fi
+        if [[ "$vendor" == influxdata ]]; then
+            gpg --batch --dearmor --output "$work/key" "$work/download" || return 1
+        else
+            mv -- "$work/download" "$work/key" || return 1
+        fi
+    fi
+    {
+        printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: ' "$uri" "$suite"
+        if [[ -n "$arch" ]]; then printf 'stable\nArchitectures: %s\n' "$arch"
+        else printf 'main\n'; fi
+        printf 'Signed-By: %s\n' "$key"
+    } > "$work/source" || return 1
+    chmod 0644 "$work/key" "$work/source" || return 1
+    changes+=("$work/key" "$key" "$work/source" "$source")
+    if [[ -f "$legacy" ]]; then
+        # Only remove the vendor entry. A .list file can contain other repositories.
+        awk -v uri="$uri" '
+            $1=="deb" || $1=="deb-src" {
+                i=2
+                if ($i ~ /^\[/) { while (i<=NF && $i !~ /\]$/) i++; i++ }
+                url=$i; sub(/\/$/, "", url); sub(/^http:/, "https:", url)
+                if (url==uri) next
+            }
+            { print }
+        ' "$legacy" > "$work/list" || return 1
+        if [[ -s "$work/list" ]]; then
+            chmod --reference="$legacy" "$work/list" || return 1
+            changes+=("$work/list" "$legacy")
+        else
+            changes+=('' "$legacy")
+        fi
+    fi
+    if [[ -n "$legacy_key" && -f "$legacy_key" ]] && repository_key_matches "$legacy_key" "$fingerprint"; then
+        changes+=('' "$legacy_key")
+    fi
+    verify_vendor_repository() { refresh_debian_package_lists "Validation failed for $vendor."; }
+    apply_staged_files verify_vendor_repository "${changes[@]}" || return 1
+    log SUCCESS "Verified the $vendor repository."
+)
+
+configure_docker_repository() {
+    configure_vendor_repository docker
+}
 
 # Run only in the target account, with its own HOME, runtime bus and Docker context.
 docker_as_user() {
@@ -1689,17 +1730,7 @@ install_go() {
 install_telegraf() {
     log "INFO" "Setting up Telegraf..."
 
-    local source_file="/etc/apt/sources.list.d/influxdata.sources"
-    local legacy_source_file="/etc/apt/sources.list.d/influxdata.list"
-    local key_file="/etc/apt/keyrings/influxdata-archive.gpg"
-    local legacy_key_file="/etc/apt/trusted.gpg.d/influxdata-archive.gpg"
-    local key_fingerprint="24C975CBA61A024EE1B631787C3D57159FC2F927"
-    local key_download=""
-    local key_temp=""
-    local key_valid="no"
-    local source_temp=""
-    local expected_source=""
-    local current_source=""
+
     local telegraf_version=""
     local previous_package_version=""
     local current_package_version=""
@@ -1718,150 +1749,7 @@ install_telegraf() {
         fi
     fi
 
-    install -m 0755 -d /etc/apt/keyrings /etc/apt/sources.list.d
-
-    if [[ -e "$legacy_source_file" ]]; then
-        if [[ ! -f "$legacy_source_file" ]]; then
-            log "ERROR" "$legacy_source_file exists but is not a regular file"
-            return 1
-        fi
-
-        if rm -f "$legacy_source_file"; then
-            log "SUCCESS" "Removed legacy InfluxData repository"
-        else
-            log "ERROR" "Failed to remove legacy InfluxData repository"
-            return 1
-        fi
-    fi
-
-    if [[ -e "$key_file" && ! -f "$key_file" ]]; then
-        log "ERROR" "$key_file exists but is not a regular file"
-        return 1
-    fi
-
-    if [[ -f "$key_file" ]] &&
-       gpg --show-keys --with-fingerprint --with-colons "$key_file" 2>/dev/null |
-           awk -F: -v expected="$key_fingerprint" \
-               '$1 == "fpr" && $10 == expected { found = 1 } END { exit(found ? 0 : 1) }'; then
-        key_valid="yes"
-    fi
-
-    if [[ "$key_valid" == "no" ]]; then
-        if [[ -f "$key_file" ]]; then
-            log "WARN" "InfluxData GPG key is invalid; replacing..."
-        else
-            log "INFO" "Adding InfluxData GPG key..."
-        fi
-
-        key_download=$(mktemp /tmp/influxdata-archive.key.XXXXXX) || {
-            log "ERROR" "Failed to create temporary GPG key file"
-            return 1
-        }
-
-        if ! curl -fsSL \
-            --retry 5 \
-            --retry-delay 2 \
-            --retry-all-errors \
-            --connect-timeout 15 \
-            -o "$key_download" \
-            https://repos.influxdata.com/influxdata-archive.key; then
-            log "ERROR" "Failed to download InfluxData GPG key"
-            rm -f "$key_download"
-            return 1
-        fi
-
-        if gpg --show-keys --with-fingerprint --with-colons "$key_download" 2>/dev/null |
-           awk -F: -v expected="$key_fingerprint" \
-               '$1 == "fpr" && $10 == expected { found = 1 } END { exit(found ? 0 : 1) }'; then
-            log "SUCCESS" "InfluxData GPG key verified"
-        else
-            log "ERROR" "GPG key fingerprint verification failed"
-            rm -f "$key_download"
-            return 1
-        fi
-
-        key_temp=$(mktemp /etc/apt/keyrings/influxdata-archive.gpg.XXXXXX) || {
-            log "ERROR" "Failed to create temporary keyring"
-            rm -f "$key_download"
-            return 1
-        }
-
-        if ! gpg --dearmor --yes --output "$key_temp" "$key_download" > /dev/null 2>&1; then
-            log "ERROR" "Failed to create InfluxData keyring"
-            rm -f "$key_download" "$key_temp"
-            return 1
-        fi
-
-        chmod 0644 "$key_temp"
-        if ! mv -f "$key_temp" "$key_file"; then
-            log "ERROR" "Failed to install InfluxData keyring"
-            rm -f "$key_download" "$key_temp"
-            return 1
-        fi
-
-        rm -f "$key_download"
-        log "SUCCESS" "InfluxData GPG key configured"
-    fi
-
-    expected_source=$(cat << EOF
-Types: deb
-URIs: https://repos.influxdata.com/debian
-Suites: stable
-Components: main
-Signed-By: $key_file
-EOF
-)
-
-    if [[ -f "$source_file" ]]; then
-        current_source=$(<"$source_file")
-    elif [[ -e "$source_file" ]]; then
-        log "ERROR" "$source_file exists but is not a regular file"
-        return 1
-    fi
-
-    if [[ "$current_source" == "$expected_source" ]]; then
-        log "INFO" "InfluxData repository is already up to date"
-    else
-        if [[ -f "$source_file" ]]; then
-            log "INFO" "Replacing outdated InfluxData repository..."
-        else
-            log "INFO" "Adding InfluxData repository..."
-        fi
-
-        source_temp=$(mktemp /etc/apt/sources.list.d/influxdata.sources.XXXXXX) || {
-            log "ERROR" "Failed to create temporary repository file"
-            return 1
-        }
-
-        if ! printf '%s\n' "$expected_source" > "$source_temp"; then
-            log "ERROR" "Failed to write InfluxData repository"
-            rm -f "$source_temp"
-            return 1
-        fi
-
-        chmod 0644 "$source_temp"
-        if ! mv -f "$source_temp" "$source_file"; then
-            log "ERROR" "Failed to install InfluxData repository"
-            rm -f "$source_temp"
-            return 1
-        fi
-
-        log "SUCCESS" "InfluxData repository configured"
-    fi
-
-    if [[ -e "$legacy_key_file" ]]; then
-        if [[ ! -f "$legacy_key_file" ]]; then
-            log "ERROR" "$legacy_key_file exists but is not a regular file"
-            return 1
-        fi
-
-        if rm -f "$legacy_key_file"; then
-            log "SUCCESS" "Removed legacy InfluxData GPG key"
-        else
-            log "ERROR" "Failed to remove legacy InfluxData GPG key"
-            return 1
-        fi
-    fi
+    configure_vendor_repository influxdata || return 1
 
     if [[ "$telegraf_installed" == "yes" ]]; then
         while true; do
@@ -1884,12 +1772,6 @@ EOF
         if [[ "$update_telegraf" == "yes" ]]; then
             previous_package_version=$(dpkg-query -W -f='${Version}' telegraf 2>/dev/null)
 
-            log "INFO" "Updating package list..."
-            apt-get update > /dev/null 2>&1 || {
-                log "ERROR" "Failed to update package list"
-                return 1
-            }
-
             log "INFO" "Updating Telegraf..."
             DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
                 -o Dpkg::Options::="--force-confold" telegraf > /dev/null 2>&1 || {
@@ -1908,12 +1790,6 @@ EOF
             log "INFO" "Telegraf update skipped"
         fi
     else
-        log "INFO" "Updating package list..."
-        apt-get update > /dev/null 2>&1 || {
-            log "ERROR" "Failed to update package list"
-            return 1
-        }
-
         log "INFO" "Installing Telegraf..."
         DEBIAN_FRONTEND=noninteractive apt-get install -y telegraf > /dev/null 2>&1 || {
             log "ERROR" "Failed to install Telegraf"
@@ -2259,8 +2135,8 @@ install_komari_agent() {
 }
 
 install_gost_socks5() (
-    local architecture asset asset_url expected_sha actual_sha version installed_version package package_name package_architecture
-    local temp_dir manager_source manager_target package_was_installed package_installed old_enabled old_active config_file manager_changed=no package_changed=no package_choice
+    local version installed_version package resume=no service_choice
+    local temp_dir manager_source manager_target package_was_installed config_file manager_changed=no package_changed=no package_choice ports command_name
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log ERROR 'Root privileges are required.'
@@ -2291,30 +2167,19 @@ install_gost_socks5() (
         }
         manager_changed=yes
     }
-    install -d -m 0755 "$(dirname -- "$config_file")" || {
-        log ERROR 'Failed to create the GOST configuration directory.'
+    [[ -f "$manager_source" && ! -L "$manager_source" ]] || {
+        log ERROR 'The standalone GOST manager is missing.'
         return 1
     }
-    if [[ -e "$config_file" || -L "$config_file" ]]; then
-        [[ -f "$config_file" && ! -L "$config_file" ]] || {
-            log ERROR 'The existing GOST configuration must be a regular file.'
-            return 1
-        }
-    else
-        printf 'services:\n' > "$config_file" || {
-            log ERROR 'Failed to create the GOST base configuration.'
-            return 1
-        }
-        chmod 0644 "$config_file" || return 1
-    fi
-    chmod 0644 "$config_file" || {
-        log ERROR 'Failed to set GOST configuration permissions.'
-        return 1
-    }
+    local GOST_CONFIG_FILE="$config_file"
+    # shellcheck source=modules/gost.sh
+    source "$manager_source" || return 1
+    acquire_manager_lock || return 1
+    ensure_gost_config || return 1
     # Keep this action small on 256 MiB machines. It only installs or updates
     # the GOST package and manager. SOCKS5 configuration belongs to gost.sh.
     local -a missing_packages=()
-    for package in ca-certificates curl; do
+    for package in ca-certificates curl python3-yaml iproute2 util-linux; do
         if ! dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
             missing_packages+=("$package")
         fi
@@ -2332,18 +2197,13 @@ install_gost_socks5() (
             return 1
         }
     fi
-    for command_name in curl dpkg-deb sha256sum dpkg systemctl; do
+    require_tools || return 1
+    for command_name in curl dpkg-deb sha256sum dpkg dpkg-query systemctl; do
         command -v "$command_name" >/dev/null 2>&1 || {
             log ERROR "Required command is missing: $command_name"
             return 1
         }
     done
-
-    case "$(uname -m)" in
-        x86_64|amd64) architecture=amd64 ;;
-        aarch64|arm64) architecture=arm64 ;;
-        *) log ERROR 'GOST SOCKS5 Debian packages currently support amd64 and arm64.'; return 1 ;;
-    esac
 
     temp_dir=$(mktemp -d) || { log ERROR 'Failed to create a temporary directory.'; return 1; }
     trap 'rm -rf -- "$temp_dir"' EXIT
@@ -2351,11 +2211,6 @@ install_gost_socks5() (
     if dpkg-query -W -f='${db:Status-Status}' gost 2>/dev/null | grep -qx installed; then
         package_was_installed=yes
     fi
-    old_enabled=no
-    systemctl is-enabled --quiet gost 2>/dev/null && old_enabled=yes
-    old_active=no
-    systemctl is-active --quiet gost 2>/dev/null && old_active=yes
-
     log INFO 'Resolving the latest stable GOST release from the official GitHub release API...'
     curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
         https://api.github.com/repos/go-gost/gost/releases/latest -o "$temp_dir/release.json" || {
@@ -2368,10 +2223,7 @@ install_gost_socks5() (
         log ERROR 'GOST returned an unexpected release tag.'
         return 1
     }
-    installed_version=''
-    if command -v gost >/dev/null 2>&1; then
-        installed_version=$(gost -V 2>/dev/null | sed -nE 's/^gost[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)
-    fi
+    installed_version=$(gost_binary_version) || installed_version=''
     if [[ "$package_was_installed" == yes || -n "$installed_version" ]]; then
         if [[ -n "$installed_version" && "$installed_version" != "${version#v}" ]]; then
             read -r -p "Installed GOST $installed_version; latest is ${version#v}. Update the package? [y/N]: " package_choice || return 1
@@ -2387,66 +2239,31 @@ install_gost_socks5() (
     else
         package_changed=yes
     fi
+    ports=$(gost_config ports) || return 1
+    if [[ -n "$ports" ]] && ! systemctl is-active --quiet gost; then
+        read -r -p 'Existing SOCKS5 nodes are stopped. Start GOST and enable it at boot? [y/N]: ' service_choice ||
+            service_choice=''
+        case "${service_choice,,}" in
+            y|yes) resume=yes ;;
+            *) log INFO 'Leaving GOST stopped.' ;;
+        esac
+    fi
     if [[ "$package_changed" == yes ]]; then
-        asset="gost_${version#v}_linux_${architecture}.deb"
-        asset_url="https://github.com/go-gost/gost/releases/download/$version/$asset"
-        curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-            "$asset_url" -o "$temp_dir/gost.deb" || {
-            log ERROR 'Failed to download the official GOST Debian package.'
-            return 1
-        }
-        curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-            "https://github.com/go-gost/gost/releases/download/$version/checksums.txt" -o "$temp_dir/checksums.txt" || {
-            log ERROR 'Failed to download the GOST checksum manifest.'
-            return 1
-        }
-        expected_sha=$(awk -v name="$asset" '$2 == name || $2 == "*"name {print $1; exit}' "$temp_dir/checksums.txt")
-        [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]] || { log ERROR 'GOST checksum is missing.'; return 1; }
-        actual_sha=$(sha256sum "$temp_dir/gost.deb" | awk '{print $1}')
-        [[ "$actual_sha" == "$expected_sha" ]] || { log ERROR 'GOST package checksum verification failed.'; return 1; }
-        package_name=$(dpkg-deb -f "$temp_dir/gost.deb" Package 2>/dev/null) || {
-            log ERROR 'Downloaded GOST package is invalid.'
-            return 1
-        }
-        package_architecture=$(dpkg-deb -f "$temp_dir/gost.deb" Architecture 2>/dev/null) || {
-            log ERROR 'Downloaded GOST package has no architecture metadata.'
-            return 1
-        }
-        [[ "$package_name" == gost && "$package_architecture" == "$architecture" ]] || {
-            log ERROR "Downloaded GOST package metadata is unexpected ($package_name/$package_architecture)."
-            return 1
-        }
-
-        package_installed=yes
-        dpkg --unpack "$temp_dir/gost.deb" > /dev/null 2>&1 || {
-            log ERROR 'Failed to unpack the GOST package.'
-            [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
-            return 1
-        }
-        if ! dpkg --configure gost > /dev/null 2>&1; then
-            log ERROR 'Failed to configure the GOST package.'
-            [[ "$package_was_installed" == no ]] && dpkg --purge gost >/dev/null 2>&1 || true
-            return 1
+        apply_gost_change package "${version#v}" "$ports" "$ports" "$resume" || return 1
+    elif [[ "$resume" == yes ]]; then
+        apply_gost_change resume '' "$ports" "$ports" || return 1
+    else
+        secure_service_config || return 1
+        if [[ -z "$ports" ]]; then
+            gost_restart '' || return 1
+        elif systemctl is-active --quiet gost; then
+            gost_set_enabled yes || return 1
         fi
-        command -v gost >/dev/null 2>&1 || {
-            log ERROR 'GOST binary was not installed.'
-            return 1
-        }
-        systemctl daemon-reload >/dev/null 2>&1 || {
-            log ERROR 'Failed to reload systemd after installing GOST.'
-            return 1
-        }
+    fi
+    if [[ "$resume" == yes ]]; then
+        log SUCCESS 'GOST is running and enabled at boot.'
     fi
     install_gost_manager || return 1
-    if [[ "$package_changed" == yes && "$old_active" == yes ]]; then
-        systemctl restart gost >/dev/null 2>&1 || {
-            log ERROR 'GOST was updated, but the existing service failed to restart.'
-            return 1
-        }
-    elif [[ "$package_changed" == yes ]]; then
-        systemctl stop gost >/dev/null 2>&1 || true
-        [[ "$old_enabled" == yes ]] || systemctl disable gost >/dev/null 2>&1 || true
-    fi
     if [[ "$manager_changed" == yes ]]; then
         log SUCCESS "Updated GOST manager script at $manager_target."
     else

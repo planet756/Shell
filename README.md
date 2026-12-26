@@ -62,9 +62,11 @@ gost.sh update
 
 Leave the username or password blank to generate it. UDP is off by default. After a successful add, the manager displays the SOCKS5 link.
 
-Removing the last node stops GOST and keeps the server address. The next `gost.sh add` starts GOST again.
+Adding the first node starts GOST and enables it at boot. Removing the last node stops and disables GOST, keeping the server address. Credentials and node links are shown only in an interactive terminal.
 
-`update` updates the GOST binary. To update the installed `gost.sh` manager script, run DebianKit again and select `09. Install GOST`.
+`gost.sh update` updates GOST. Both update paths verify a rollback package before replacing an installed version.
+
+Select `09. Install GOST` again to refresh the manager. Package replacement and starting stopped nodes are separate choices. Both default to No.
 
 ## Reinstall OS
 
@@ -80,8 +82,9 @@ bash debiankit.sh reinstall --help
 
 - Debian 13 uses the official network installer.
 - Windows uses Windows 10 IoT Enterprise LTSC 2021 (x64) from NTriver by default.
+- Windows caches and verifies the full ISO in RAM before erasing the disk. Allow at least the ISO size plus 1.5 GiB of RAM and a 48 GiB system disk.
 - English is built in. Other languages require a custom URL.
 - The current hostname is preserved by default.
-- Reinstallation erases all data on the target disk. Back up important data first.
+- Reinstallation erases the entire system disk. Root and GRUB must be on the same disk. Back up important data first.
 - The installer can be monitored through VNC, SSH and the temporary web log.
 - Reinstallation requires x86_64 Linux with GRUB. Secure Boot, WSL and containers are unsupported.
