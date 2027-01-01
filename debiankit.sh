@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.7.0'
+readonly DEBIANKIT_VERSION='1.7.1'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no

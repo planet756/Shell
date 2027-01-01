@@ -94,6 +94,7 @@ bash debiankit.sh reinstall --help
 ```
 
 - Both Debian profiles use the official network installer. Minimal skips the standard utilities task and uses temporary swap only during installation.
+- Debian asks for the SSH port (default 22) and temporary web progress port (default 8080). Enter the internal ports behind NAT. Use `--ssh-port` or `--web-port` to skip the corresponding prompt.
 - Minimal targets 256 MiB RAM and a 4 GiB disk. Below 512 MiB usable RAM, supported cloud disk and network drivers are required.
 - Windows uses Windows 10 IoT Enterprise LTSC 2021 (x64) from NTriver by default.
 - Windows caches and verifies the full ISO in RAM before erasing the disk. Allow at least the ISO size plus 1.5 GiB of RAM and a 48 GiB system disk.

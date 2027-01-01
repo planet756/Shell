@@ -32,7 +32,8 @@ WINDOWS_FILENAME='en-us_windows_10_iot_enterprise_ltsc_2021_x64_dvd_257ad90f.iso
 WINDOWS_SHA256='a0334f31ea7a3e6932b9ad7206608248f0bd40698bfb8fc65f14fc5e4976c160'
 DRY_RUN=no DISK='' DISK_PTUUID='' DISK_BYTES='' BOOT_MODE=''
 NETWORK_MODE=auto NIC='' MAC='' ADDRESS='' GATEWAY='' DNS='' DNS_EXPLICIT=no NETMASK=''
-HOSTNAME_VALUE='' SSH_PORT=22 RDP_PORT=3389 WEB_PORT=8080 WEB_PORT_SET=no WEB_TOKEN='' SSH_KEY_FILE='' ISO_URL=''
+HOSTNAME_VALUE='' SSH_PORT=22 SSH_PORT_SET=no RDP_PORT=3389 WEB_PORT=8080 WEB_PORT_SET=no
+WEB_TOKEN='' SSH_KEY_FILE='' ISO_URL=''
 CUSTOM_ISO_SHA256='' ISO_SOURCE=ntriver WINDOWS_ISO_OPTION=no ISO_BYTES=''
 PASSWORD_HASH='' WINDOWS_PASSWORD='' GENERATED_PASSWORD='' VIRTIO=no WORK_DIR='' PREPARING=no
 GRUB_CONFIG='' GRUB_ENV='' GRUB_MKCONFIG='' GRUB_REBOOT='' GRUB_EDITENV='' GRUB_PROBE=''
@@ -89,7 +90,7 @@ Options:
   --gateway IPv4             Static gateway (default: current gateway)
   --dns IPv4[,IPv4]           Default: current upstream resolvers
   --hostname NAME            Default: keep the current system hostname
-  --ssh-port PORT             Debian SSH / Windows installation environment
+  --ssh-port PORT             Debian SSH / Windows installation SSH, default 22
   --ssh-key FILE              Optional local OpenSSH public key file
   --web-port PORT             Debian installation web logs, default 8080
   --rdp-port PORT             Windows RDP port, default 3389
@@ -98,6 +99,7 @@ Options:
   --iso-sha256 HASH           Custom ISO SHA-256 (default: original en-US IoT ISO hash)
 
 Built-in sources only install English (United States), without a language prompt.
+Debian prompts for any SSH or web port not specified above. Use internal ports behind NAT.
 Custom sources allow English or Simplified Chinese; select with --lang or the menu.
 Debian --url must mirror the current official SHA256SUMS and netboot/debian-installer/amd64 files.
 Windows automatically downloads the original en-US IoT ISO from NTriver.
@@ -132,7 +134,9 @@ select_preset() {
         if [[ "$id" == "$requested" ]]; then
             TARGET="$id"
             if [[ "$INSTALLER" == debian ]]; then
-                (( 10#$WEB_PORT != 10#$SSH_PORT )) || fail 'SSH and web log ports must differ.'
+                if [[ "$DRY_RUN" == yes || ( "$SSH_PORT_SET" == yes && "$WEB_PORT_SET" == yes ) ]]; then
+                    [[ "$WEB_PORT" != "$SSH_PORT" ]] || fail 'SSH and web progress ports must differ.'
+                fi
             elif [[ "$WEB_PORT_SET" == yes ]]; then
                 fail '--web-port currently applies to Debian installation logs.'
             fi
@@ -245,6 +249,25 @@ show_menu() {
 
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
+prompt_port() {
+    local -n port="$1"
+    local label="$2" reserved="$3" value prompt
+    prompt="$label [$port]: "
+    if [[ "$port" == "$reserved" ]]; then prompt="$label (1-65535, except $reserved): "; fi
+    while true; do
+        read -r -p "$prompt" value || fail 'Port input ended. Installation was not prepared.'
+        value=${value:-$port}
+        if ! valid_port "$value"; then
+            printf 'Enter a port from 1 to 65535.\n' >&2
+        elif (( 10#$value == reserved )); then
+            printf 'SSH and web progress ports must differ.\n' >&2
+        else
+            port=$((10#$value))
+            return 0
+        fi
+    done
+}
+
 resolve_hostname() {
     if [[ -z "$HOSTNAME_VALUE" ]]; then
         HOSTNAME_VALUE=$(uname -n) || fail 'Cannot read the current hostname. Use --hostname NAME.'
@@ -280,7 +303,7 @@ parse_args() {
                     --gateway) GATEWAY="$value" ;;
                     --dns) DNS="$value"; DNS_EXPLICIT=yes ;;
                     --hostname) HOSTNAME_VALUE="$value" ;;
-                    --ssh-port) SSH_PORT="$value" ;;
+                    --ssh-port) SSH_PORT="$value"; SSH_PORT_SET=yes ;;
                     --ssh-key) SSH_KEY_FILE="$value" ;;
                     --rdp-port) RDP_PORT="$value" ;;
                     --web-port) WEB_PORT="$value"; WEB_PORT_SET=yes ;;
@@ -299,6 +322,8 @@ parse_args() {
     # Explicit static settings must not be discarded by automatic DHCP detection.
     if [[ "$NETWORK_MODE" == auto && ( -n "$ADDRESS" || -n "$GATEWAY" ) ]]; then NETWORK_MODE=static; fi
     if ! valid_port "$SSH_PORT" || ! valid_port "$RDP_PORT" || ! valid_port "$WEB_PORT"; then fail 'Port must be between 1 and 65535.'; fi
+    SSH_PORT=$((10#$SSH_PORT))
+    WEB_PORT=$((10#$WEB_PORT))
     if [[ -n "$ISO_URL" ]]; then
         [[ "$ISO_URL" == https://* && "$ISO_URL" != *[$'\r\n']* ]] || fail 'ISO must be an HTTPS URL.'
     fi
@@ -2439,6 +2464,16 @@ main() {
     for path in "$GRUB_FRAGMENT" "$STATE_DIR" "$BOOT_DIR"; do
         [[ ! -e "$path" && ! -L "$path" ]] || fail 'An installation state already exists. Run reinstall reset before preparing again.'
     done
+    if [[ "$INSTALLER" == debian ]]; then
+        if [[ "$SSH_PORT_SET" == no ]]; then
+            local reserved=0
+            if [[ "$WEB_PORT_SET" == yes ]]; then reserved=$WEB_PORT; fi
+            prompt_port SSH_PORT 'SSH port' "$reserved"
+        fi
+        if [[ "$WEB_PORT_SET" == no ]]; then
+            prompt_port WEB_PORT 'Web progress port' "$SSH_PORT"
+        fi
+    fi
     ui_section 'Reinstall OS - Review'
     show_configuration detected
     printf '\nBoot settings change only if you confirm the reboot.\n'
