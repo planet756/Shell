@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.6.8'
+readonly DEBIANKIT_VERSION='1.7.0'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -99,14 +99,13 @@ Usage:
   sudo bash debiankit.sh debian ACTION            Run a setup action
   sudo bash debiankit.sh reinstall PRESET         Prepare OS reinstallation
   bash debiankit.sh reinstall --dry-run PRESET    Preview reinstallation
-  sudo bash debiankit.sh reinstall reset          Cancel BEFORE reboot
+  sudo bash debiankit.sh reinstall reset          Recover interrupted preparation
 
 Debian actions: sources, user, bbr, docker, telegraf, komari, nodejs, go, gost,
                 reset-init
-Reinstall presets: debian13, windows10-iot-ltsc
+Reinstall presets: debian13, debian13-minimal, windows10-iot-ltsc
 Run bash debiankit.sh reinstall --help for reinstallation options.
-Menu option 00 opens Reinstall OS: choose a system, cancel pending installation,
-or return to the main menu.
+Menu option 00 opens Reinstall OS. Only confirming the reboot starts installation.
 Menu option 06 installs Komari as a system service running as komari (UID/GID 5774).
 Menu option 09 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
 Use gost.sh afterward for service management; DebianKit does not manage GOST services.
@@ -136,7 +135,7 @@ run_module() {
 }
 
 reinstall_menu() {
-    local catalog id label choice index selected
+    local catalog id label choice index selected prompt
     local -a presets=() labels=()
     if ! catalog=$(run_module reinstall --list); then
         log ERROR 'Cannot load reinstallation presets.'
@@ -147,10 +146,11 @@ reinstall_menu() {
         presets+=("$id")
         labels+=("$label")
     done <<< "$catalog"
-    (( ${#presets[@]} > 0 && ${#presets[@]} < 99 )) || {
+    (( ${#presets[@]} > 0 && ${#presets[@]} <= 99 )) || {
         log ERROR 'No usable reinstallation presets were found.'
         return 1
     }
+    printf -v prompt 'Select option [00-%02d]: ' "${#presets[@]}"
     while true; do
         if [[ -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]]; then clear; fi
         printf '%b\n' "${BLUE}======================================${NC}"
@@ -159,15 +159,14 @@ reinstall_menu() {
         for index in "${!presets[@]}"; do
             printf '%02d. %s\n' "$((index + 1))" "${labels[index]}"
         done
-        printf '%s\n' '' '99. Cancel Pending Reinstallation' '00. Back to Main Menu'
+        printf '%s\n' '' '00. Back to Main Menu'
         printf '%b\n' "${BLUE}======================================${NC}"
-        if ! read -r -p 'Select option [00-99]: ' choice; then
+        if ! read -r -p "$prompt" choice; then
             entry_error 'Interactive input is unavailable.'
             return 1
         fi
         case "$choice" in
             0|00) return 0 ;;
-            99) selected=reset ;;
             *)
                 if [[ ! "$choice" =~ ^[0-9]{1,2}$ ]] ||
                    (( 10#$choice < 1 || 10#$choice > ${#presets[@]} )); then

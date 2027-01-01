@@ -6,6 +6,7 @@ umask 077
 # id|display name|installer|release/image name|language
 readonly -a OS_PRESETS=(
     'debian13|Debian 13|debian|trixie|en-us'
+    'debian13-minimal|Debian 13 Minimal|debian|trixie|en-us'
     'windows10-iot-ltsc|Windows 10 IoT Enterprise LTSC 2021 (x64)|windows|Windows 10 IoT Enterprise LTSC 2021|en-us'
 )
 readonly STATE_DIR='/var/lib/standalone-reinstall'
@@ -36,6 +37,8 @@ CUSTOM_ISO_SHA256='' ISO_SOURCE=ntriver WINDOWS_ISO_OPTION=no ISO_BYTES=''
 PASSWORD_HASH='' WINDOWS_PASSWORD='' GENERATED_PASSWORD='' VIRTIO=no WORK_DIR='' PREPARING=no
 GRUB_CONFIG='' GRUB_ENV='' GRUB_MKCONFIG='' GRUB_REBOOT='' GRUB_EDITENV='' GRUB_PROBE=''
 REINSTALL_LOCK_FD=''
+MEMORY_MIB=0 LOW_MEMORY=no DEBIAN_KERNEL=linux-image-amd64 DISK_DRIVER='' NIC_DRIVER=''
+GRUB_STARTED=no
 
 fail() { printf '\nERROR: %s\n' "$1" >&2; exit 1; }
 
@@ -71,8 +74,9 @@ Standalone reinstaller
 Usage:
   sudo bash debiankit.sh reinstall                    Interactive reinstallation menu
   sudo bash debiankit.sh reinstall debian13           Prepare Debian 13
+  sudo bash debiankit.sh reinstall debian13-minimal   Prepare minimal Debian 13
   sudo bash debiankit.sh reinstall windows10-iot-ltsc Prepare IoT LTSC 2021 x64
-  sudo bash debiankit.sh reinstall reset              Cancel BEFORE reboot
+  sudo bash debiankit.sh reinstall reset              Recover interrupted preparation
   bash debiankit.sh reinstall --list                  List presets
   bash debiankit.sh reinstall --languages             List supported languages
   bash debiankit.sh reinstall --dry-run PRESET        Preview without system changes
@@ -95,17 +99,19 @@ Options:
 
 Built-in sources only install English (United States), without a language prompt.
 Custom sources allow English or Simplified Chinese; select with --lang or the menu.
-Debian --url must contain SHA256SUMS and netboot/debian-installer/amd64 files.
+Debian --url must mirror the current official SHA256SUMS and netboot/debian-installer/amd64 files.
 Windows automatically downloads the original en-US IoT ISO from NTriver.
 Other Windows languages require a matching custom IoT ISO URL and SHA-256.
 The previous preset name windows10-ltsc remains an alias for windows10-iot-ltsc.
 
-Run on an x86_64 Linux server with GRUB and BIOS or UEFI (Secure Boot off).
+Run on an x86_64 Debian or Ubuntu server with GRUB (Secure Boot off).
 Debian uses its official network installer. Windows uses an Alpine RAM
 environment, original Microsoft ISO, and Fedora VirtIO drivers when needed.
 Windows needs RAM for the entire ISO plus at least 1.5 GiB of workspace.
 Passwords are requested interactively; Enter generates a password shown once on the terminal.
-Preparation changes the boot configuration. Reboot manually to install.
+Minimal skips the standard utilities task. Target: 256 MiB RAM, 4 GiB disk.
+Below 512 MiB usable RAM, compatible cloud storage and network drivers are required.
+Only confirming the reboot schedules installation. Enter cancels and cleans up.
 Installation erases every partition on the selected disk.
 EOF
 }
@@ -218,12 +224,11 @@ show_menu() {
         printf '%02d. %s\n' "$index" "$label"
         index=$((index + 1))
     done
-    printf '99. Cancel pending installation\n00. Exit\n\n'
+    printf '00. Exit\n\n'
     while true; do
-        read -r -p 'Select option: ' choice || fail 'Interactive input is required.'
+        read -r -p "$(printf 'Select option [00-%02d]: ' "${#OS_PRESETS[@]}")" choice || fail 'Interactive input is required.'
         case "$choice" in
             0|00) TARGET='exit'; return ;;
-            99) TARGET=reset; return ;;
         esac
         index=1
         for row in "${OS_PRESETS[@]}"; do
@@ -266,7 +271,7 @@ parse_args() {
             --dry-run) DRY_RUN=yes; shift; continue ;;
             --disk|--network|--address|--gateway|--dns|--hostname|--ssh-port|--ssh-key|--rdp-port|--web-port|--iso|--url|--iso-sha256|--lang)
                 name="$1"; shift
-                (( $# )) && [[ -n "$1" && "$1" != --* ]] || fail 'Option requires a value.'
+                if (( ! $# )) || [[ -z "$1" || "$1" == --* ]]; then fail 'Option requires a value.'; fi
                 value="$1"
                 case "$name" in
                     --disk) DISK="$value" ;;
@@ -306,8 +311,12 @@ parse_args() {
         local key_type
         key_type=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$SSH_KEY_FILE")
         case "$key_type" in ssh-*|ecdsa-*|sk-*) ;; *) fail '--ssh-key requires an OpenSSH public key (.pub), not a private key.' ;; esac
-        ssh-keygen -l -f "$SSH_KEY_FILE" >/dev/null 2>&1 || fail 'Invalid OpenSSH public key file.'
+        if [[ "$DRY_RUN" == yes ]]; then validate_ssh_key; fi
     fi
+}
+
+validate_ssh_key() {
+    ssh-keygen -l -f "$SSH_KEY_FILE" >/dev/null 2>&1 || fail 'Invalid OpenSSH public key file.'
 }
 
 show_configuration() {
@@ -318,6 +327,16 @@ show_configuration() {
     elif [[ "$INSTALLER" == windows ]]; then source='NTriver / original IoT ISO'
     else source='Debian official network installer'; fi
     ui_field 'Source:' "$source"
+    if [[ "$TARGET" == debian13-minimal ]]; then
+        if [[ "$mode" == detected ]]; then
+            ui_field 'Kernel:' "$DEBIAN_KERNEL"
+            ui_field 'Memory:' "$MEMORY_MIB MiB usable (low memory: $LOW_MEMORY)"
+            ui_field 'Temp swap:' 'As needed during installation only'
+        else
+            ui_field 'Kernel:' 'Cloud if compatible, otherwise generic'
+        fi
+        ui_field 'Packages:' 'Base system, SSH, networking and DebianKit prerequisites'
+    fi
     if [[ "$mode" == detected ]]; then
         disk+=" ($(awk -v bytes="$DISK_BYTES" 'BEGIN { printf "%.1f GiB", bytes / 1073741824 }'))"
         if [[ "$BOOT_MODE" == efi ]]; then boot=UEFI; else boot=BIOS; fi
@@ -354,7 +373,7 @@ preview() {
     ui_section 'Reinstall OS - Preview'
     show_configuration preview
     printf '\nPreview only. Disk and network have not been checked.\n'
-    printf 'Nothing is downloaded or changed. Installation requires a manual reboot.\n'
+    printf 'Nothing is downloaded or changed. Installation requires reboot confirmation.\n'
 }
 
 show_generated_password() {
@@ -392,26 +411,31 @@ show_ready() {
         fi
         printf '    Allow inbound TCP %s and %s in the VPS firewall.\n' "$SSH_PORT" "$WEB_PORT"
     fi
-    printf '\n  Start installation:\n    sudo reboot\n'
-    printf '\n  Cancel before reboot:\n    sudo bash debiankit.sh reinstall reset\n'
+    printf '\n  Ready to install %s on %s.\n' "$LABEL" "$DISK"
     printf '\nWARNING: Starting installation will erase ALL partitions and data on %s.\n' "$DISK"
 }
 
 offer_reboot() {
-    local answer
+    local answer environment
     printf '\nReboot now to start installation? [y/N]: '
-    read -r answer || { printf '\nReboot postponed. The pending installation was kept.\n'; return 0; }
-    case "$answer" in
-        y|Y|yes|Yes|YES)
-            printf '\nRebooting to start installation...\n'
-            if reboot; then
-                # Internal status: the entrypoint closes its menus and reports success.
-                return "$REBOOT_REQUESTED_STATUS"
-            fi
-            fail 'Reboot failed. The pending installation was kept; retry with sudo reboot.'
-            ;;
-        *) printf '\nReboot postponed. The pending installation was kept.\n' ;;
+    read -r answer || answer=''
+    case "${answer,,}" in
+        y|yes) ;;
+        *) printf '\nCancelled. Boot settings were not changed.\n'; return 0 ;;
     esac
+    environment=$("$GRUB_EDITENV" "$GRUB_ENV" list) || fail 'Cannot recheck GRUB boot state.'
+    if grep -q '^next_entry=.' <<< "$environment" || [[ -e "$GRUB_FRAGMENT" || -L "$GRUB_FRAGMENT" ]]; then
+        fail 'Boot state changed during preparation. Nothing was scheduled.'
+    fi
+    GRUB_STARTED=yes
+    progress_step 3 'Set one-shot boot entry'
+    write_grub_entry
+    printf '\nRebooting to start installation...\n'
+    if reboot; then
+        PREPARING=no
+        return "$REBOOT_REQUESTED_STATUS"
+    fi
+    fail 'Reboot failed. Restoring the previous boot configuration.'
 }
 
 find_grub() {
@@ -440,6 +464,31 @@ find_grub() {
     grep -q 'next_entry' "$GRUB_CONFIG" || fail 'Current GRUB configuration does not support one-shot entries.'
 }
 
+ensure_reinstall_tools() {
+    local id tool
+    id=$(awk -F= '$1=="ID" {gsub(/"/,"",$2);print $2;exit}' /etc/os-release)
+    [[ "$id" == debian || "$id" == ubuntu ]] || fail 'Reinstallation requires a Debian or Ubuntu host.'
+    local -A packages=([curl]=curl [python3]=python3 [cpio]=cpio [gzip]=gzip [openssl]=openssl
+        [ip]=iproute2 [lsblk]=util-linux [blkid]=util-linux [findmnt]=util-linux [flock]=util-linux
+        [install]=coreutils [sha256sum]=coreutils [ssh-keygen]=openssh-client)
+    if [[ "$INSTALLER" == debian ]]; then packages[gpgv]=gpgv; packages[dpkg-deb]=dpkg; fi
+    if [[ "$TARGET" == debian13-minimal ]]; then packages[modinfo]=kmod; fi
+    local -a missing=()
+    for tool in "${!packages[@]}"; do
+        command -v "$tool" >/dev/null || missing+=("${packages[$tool]}")
+    done
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
+    if (( ${#missing[@]} )); then
+        printf 'Installing missing prerequisites: %s\n' "${missing[*]}"
+        apt-get -o Acquire::Languages=none update || fail 'Cannot update the package index.'
+        DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y "${missing[@]}" ||
+            fail 'Cannot install reinstallation prerequisites.'
+    fi
+    for tool in "${!packages[@]}"; do
+        command -v "$tool" >/dev/null || fail "Missing required command: $tool"
+    done
+}
+
 check_runtime() {
     [[ "$EUID" -eq 0 ]] || fail 'Run sudo bash debiankit.sh reinstall on the target server.'
     [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'Only x86_64 Linux hosts are currently supported.'
@@ -448,10 +497,10 @@ check_runtime() {
         fail 'Container hosts are unsupported.'
     fi
     [[ -t 0 ]] || fail 'An interactive terminal is required; do not pipe the script to bash.'
-    local command_name
-    for command_name in curl python3 cpio gzip openssl ip lsblk blkid findmnt install sha256sum ssh-keygen flock; do
-        command -v "$command_name" >/dev/null || fail "Missing required command: $command_name"
-    done
+    if [[ "$TARGET" != reset ]]; then
+        ensure_reinstall_tools
+        if [[ -n "$SSH_KEY_FILE" ]]; then validate_ssh_key; fi
+    fi
     if [[ -d /sys/firmware/efi ]]; then
         BOOT_MODE=efi
         if compgen -G '/sys/firmware/efi/efivars/SecureBoot-*' >/dev/null; then
@@ -466,7 +515,14 @@ check_runtime() {
 
 filesystem_disk() {
     local source devices candidate type disk=''
-    source=$(findmnt -nro SOURCE -T "$1") || return 1
+    if [[ "$1" == /boot/efi ]]; then
+        # -T would silently return the parent filesystem for an unmounted ESP.
+        source=$(findmnt -nro SOURCE -t vfat -M "$1") || return 1
+        type=$(lsblk -dnro PARTTYPE -- "$source") || return 1
+        case "${type,,}" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b|0xef) ;; *) return 1 ;; esac
+    else
+        source=$(findmnt -nro SOURCE -T "$1") || return 1
+    fi
     [[ "$source" == /dev/* && "$source" != *$'\n'* ]] || return 1
     devices=$(lsblk -snrpo NAME,TYPE -- "$source") || return 1
     while read -r candidate type; do
@@ -479,12 +535,12 @@ filesystem_disk() {
 }
 
 detect_disk() {
-    local root_disk boot_disk esp_disk
+    local root_disk boot_disk esp_disk layout
     root_disk=$(filesystem_disk /) || fail 'Cannot identify a unique disk for the root filesystem.'
     boot_disk=$(filesystem_disk "$GRUB_ENV") || fail 'Cannot identify a unique GRUB boot disk.'
     [[ "$root_disk" == "$boot_disk" ]] || fail 'Root and GRUB boot files must be on the same disk.'
-    if [[ "$BOOT_MODE" == efi && -d /boot/efi ]]; then
-        esp_disk=$(filesystem_disk /boot/efi) || fail 'Cannot identify the EFI boot filesystem disk.'
+    if [[ "$BOOT_MODE" == efi ]]; then
+        esp_disk=$(filesystem_disk /boot/efi) || fail 'Mount the EFI System Partition at /boot/efi before reinstalling.'
         [[ "$esp_disk" == "$root_disk" ]] || fail 'The EFI boot filesystem must be on the system disk.'
     fi
     if [[ -n "$DISK" ]]; then
@@ -493,18 +549,75 @@ detect_disk() {
     fi
     DISK=$root_disk
     [[ -b "$DISK" && "$(lsblk -dnro TYPE "$DISK")" == disk ]] || fail 'Target must be a whole block disk.'
+    if [[ "$INSTALLER" == debian ]]; then
+        if ! layout=$(lsblk -nro TYPE,FSTYPE -- "$DISK") || [[ -z "$layout" ]]; then
+            fail 'Cannot check the system disk for RAID members.'
+        fi
+        if grep -Eq '^(md|raid[0-9]*|linear)( |$)|_raid_member$' <<< "$layout"; then
+            fail 'The system disk is part of a RAID array. Automatic reinstallation stopped.'
+        fi
+    fi
     DISK_PTUUID=$(blkid -s PTUUID -o value "$DISK")
     [[ "$DISK_PTUUID" =~ ^[a-fA-F0-9-]+$ ]] || fail 'Target disk needs an existing partition-table ID.'
     DISK_BYTES=$(lsblk -bdnro SIZE "$DISK")
     if [[ "$INSTALLER" == windows && "$BOOT_MODE" == bios ]] && (( DISK_BYTES > 2199023255552 )); then
         fail 'Windows BIOS installation supports disks up to 2 TiB. Use UEFI for larger disks.'
     fi
+    check_resources
+}
+
+check_resources() {
     local memory_kib minimum_disk minimum_memory
-    memory_kib=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+    memory_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    MEMORY_MIB=$((memory_kib / 1024))
+    if [[ "$TARGET" == debian13-minimal ]]; then
+        # A nominal 256 MiB guest typically exposes ~210-230 MiB to Linux.
+        (( DISK_BYTES >= 4294967296 && MEMORY_MIB >= 200 )) ||
+            fail 'Debian 13 Minimal requires a 4 GiB disk and at least 200 MiB usable RAM (256 MiB VPS target).'
+        if (( MEMORY_MIB < 512 )); then
+            LOW_MEMORY=yes
+            local available
+            available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+            (( available >= 49152 )) || fail 'Free at least 48 MiB of memory before preparing the installer.'
+        fi
+        local work_fs boot_fs work_free boot_free
+        read -r work_fs work_free < <(df -Pk /var/lib | awk 'NR==2 {print $1,$4}')
+        read -r boot_fs boot_free < <(df -Pk /boot | awk 'NR==2 {print $1,$4}')
+        if [[ "$work_fs" == "$boot_fs" ]]; then
+            (( work_free >= 262144 )) || fail 'Free at least 256 MiB for the Minimal installer.'
+        else
+            (( work_free >= 196608 && boot_free >= 65536 )) || fail 'Free at least 192 MiB under /var/lib and 64 MiB under /boot.'
+        fi
+        return 0
+    fi
     if [[ "$INSTALLER" == windows ]]; then minimum_disk=51539607552; minimum_memory=2097152
     else minimum_disk=4294967296; minimum_memory=524288; fi
     (( DISK_BYTES >= minimum_disk && memory_kib >= minimum_memory )) ||
         fail 'Minimum resources: Debian 512 MiB RAM / 4 GiB disk; Windows 48 GiB disk and enough RAM for the ISO plus 1.5 GiB (at least 2 GiB).'
+}
+
+choose_minimal_kernel() {
+    local path driver
+    path=$(readlink -f "/sys/class/block/${DISK##*/}/device") || fail 'Cannot inspect the disk controller.'
+    while [[ "$path" == /sys/devices/* ]]; do
+        if [[ -L "$path/driver" ]]; then
+            driver=$(readlink -f "$path/driver")
+            case "${driver##*/}" in
+                virtio_blk|virtio_scsi|nvme|ahci|ata_piix|vmw_pvscsi|hv_storvsc|xen-blkfront|xen-scsifront)
+                    DISK_DRIVER=${driver##*/}; break ;;
+            esac
+        fi
+        path=${path%/*}
+    done
+    driver=$(readlink -f "/sys/class/net/$NIC/device/driver" || :)
+    case "${driver##*/}" in
+        virtio_net|ena|gve|vmxnet3|hv_netvsc|xen-netfront) NIC_DRIVER=${driver##*/} ;;
+    esac
+    if [[ -n "$DISK_DRIVER" && -n "$NIC_DRIVER" ]]; then
+        DEBIAN_KERNEL=linux-image-cloud-amd64
+    elif [[ "$LOW_MEMORY" == yes ]]; then
+        fail 'Low-memory installation requires a supported disk controller and network driver for the Debian cloud kernel.'
+    fi
 }
 
 detect_network() {
@@ -599,7 +712,7 @@ PY
 read_password() {
     local password confirmation generated=no
     GENERATED_PASSWORD=''
-    read -r -s -p 'New password [Enter = generate]: ' password || fail 'Password input ended; installation was not prepared.'
+    IFS= read -r -s -p 'New password [Enter = generate]: ' password || fail 'Password input ended; installation was not prepared.'
     printf '\n'
     if [[ -z "$password" ]]; then
         password=$(python3 - <<'PY'
@@ -614,7 +727,7 @@ PY
         ) || fail 'Random password generation failed.'
         generated=yes
     else
-        read -r -s -p 'Confirm password: ' confirmation || fail 'Password confirmation ended; installation was not prepared.'
+        IFS= read -r -s -p 'Confirm password: ' confirmation || fail 'Password confirmation ended; installation was not prepared.'
         printf '\n'
         [[ "$password" == "$confirmation" ]] || fail 'Passwords must match.'
     fi
@@ -713,7 +826,7 @@ resolve_iso() {
 pack_initrd() {
     local source="$1" overlay="$2" destination="$3"
     cp "$source" "$destination"
-    (cd "$overlay" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -1) >> "$destination"
+    (cd "$overlay" && find . -print0 | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -1) >> "$destination"
     chmod 0600 "$destination"
 }
 
@@ -727,6 +840,7 @@ import io
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import subprocess
 import sys
 import tarfile
 
@@ -745,7 +859,7 @@ def records(text):
             result[record['Package']] = record
     return result
 
-def plan(release, index, destination):
+def plan(release, index, destination, status='', driver=''):
     expected = None
     in_hashes = False
     index_name = 'main/debian-installer/binary-amd64/Packages.gz'
@@ -760,8 +874,17 @@ def plan(release, index, destination):
     if not expected or hashlib.sha256(data).hexdigest() != expected:
         raise ValueError('Debian installer package index checksum failed.')
     packages = records(gzip.decompress(data).decode())
+    installed = records(Path(status).read_text()) if status else {}
     selected = set()
     ordered = []
+    def queue(name, record):
+        filename = record.get('Filename', '')
+        digest = record.get('SHA256', '')
+        if (not re.fullmatch(r'pool/[A-Za-z0-9+._~/-]+\.udeb', filename)
+                or '..' in PurePosixPath(filename).parts or not re.fullmatch('[0-9a-f]{64}', digest)):
+            raise ValueError('Invalid installer package metadata.')
+        ordered.append(name+'\t'+filename+'\t'+digest)
+
     def add(name):
         if name in selected:
             return
@@ -769,6 +892,8 @@ def plan(release, index, destination):
             raise ValueError('Required Debian installer package is unavailable.')
         selected.add(name)
         record = packages[name]
+        if name in installed and installed[name]['Version'] == record['Version']:
+            return
         for dependency in record.get('Depends', '').split(','):
             if not dependency.strip():
                 continue
@@ -777,15 +902,17 @@ def plan(release, index, destination):
             if not available:
                 raise ValueError('Required installer package dependency is unavailable.')
             add(available)
-        filename = record.get('Filename', '')
-        digest = record.get('SHA256', '')
-        if (not re.fullmatch(r'pool/[A-Za-z0-9+._~/-]+\.udeb', filename)
-                or '..' in PurePosixPath(filename).parts or not re.fullmatch('[0-9a-f]{64}', digest)):
-            raise ValueError('Invalid installer package metadata.')
-        ordered.append(name+'\t'+filename+'\t'+digest)
+        queue(name, record)
     for name in ('openssh-server-udeb', 'screen-udeb'):
         add(name)
-    Path(destination).write_text('\n'.join(ordered)+'\n')
+    if driver:
+        kernel, = [name[len('kernel-image-'):] for name in installed if name.startswith('kernel-image-')]
+        if not re.fullmatch(r'[0-9.+-]+[a-z0-9.+-]*-amd64-di', kernel):
+            raise ValueError('Unknown installer kernel.')
+        for group in (('ata', 'sata') if driver in ('ahci', 'ata_piix') else ('scsi',)):
+            name = group + '-modules-' + kernel
+            queue(name, packages[name])
+    Path(destination).write_text(''.join(line+'\n' for line in ordered))
 
 def normalized(name):
     name = name[2:] if name.startswith('./') else name
@@ -850,32 +977,164 @@ def extract(archive, destination):
             else:
                 raise ValueError('Unsupported package archive entry.')
 
+def slim(work, storage, network):
+    # Index the installer's modules, never the running host's kernel modules.
+    work = Path(work)
+    tree = work/'drivers/usr/lib/modules'
+    kernel, = tree.iterdir()
+    def key(name):
+        return name.split('.')[0].replace('-', '_')
+    modules = {key(p.name): p for p in kernel.rglob('*.ko*') if p.is_file()}
+    builtin = {key(Path(p).name) for p in (kernel/'modules.builtin').read_text().splitlines()}
+    selected = set()
+    def include(name):
+        if name in selected or name in builtin:
+            return
+        if name not in modules:
+            raise ValueError('Missing Debian installer driver: '+name)
+        module = modules[name]
+        selected.add(name)
+        deps = subprocess.check_output(['modinfo','-F','depends',str(module)],text=True)
+        for dep in deps.strip().split(','):
+            if dep:
+                include(key(dep))
+    include(key(storage))
+    include(key(network))
+    overlay = work/'overlay'
+    # Only add missing modules. Keep core SCSI, console and filesystem support.
+    for name in selected:
+        src = modules[name]
+        relative = src.relative_to(work/'drivers')
+        if not (work/'original'/relative).exists():
+            dst = overlay/relative
+            dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+    # Stream newc records so device nodes, links and ownership stay intact.
+    # Repacking an extracted tree in RAM can exhaust a small VPS.
+    with gzip.open(work/'initrd.gz','rb') as src, gzip.open(work/'minimal.gz','wb',compresslevel=1) as dst:
+        while True:
+            header = src.read(110)
+            if header[:6] != b'070701':
+                raise ValueError('Unsupported Debian installer archive.')
+            size, length = int(header[54:62],16), int(header[94:102],16)
+            if not 0 < length < 4096 or size > 32*1024*1024:
+                raise ValueError('Invalid installer entry size.')
+            path = src.read(length + (-(110+length) % 4))
+            filename = path[:length-1].decode()
+            body = src.read(size + (-size % 4))
+            if len(body) < size:
+                raise ValueError('Short installer archive.')
+            # EFI may reserve enough memory for the initial rootfs to be
+            # smaller than 52 MiB. Trim before unpack, not after /init starts.
+            if filename.startswith(('etc/brltty/', 'usr/lib/brltty/')) or filename in (
+                    'usr/bin/brltty', 'usr/lib/udev/rules.d/brltty.rules', 'usr/sbin/wpa_supplicant'):
+                continue
+            if '/kernel/drivers/net/' in filename and '.ko' in filename and key(Path(filename).name) not in selected:
+                continue
+            if '/kernel/net/' in filename and any('/net/'+x+'/' in filename for x in ('wireless','mac80211','bluetooth')):
+                continue
+            if filename.startswith('var/lib/dpkg/info/') and filename.endswith('.templates'):
+                content = re.sub(rb'(?m)^(?:Description|Choices)-[\w@-]+\.UTF-8:.*\n(?:[ \t].*\n)*', b'', body[:size])
+                header = header[:54] + ('%08x' % len(content)).encode() + header[62:]
+                body = content + b'\0' * (-len(content) % 4)
+            dst.write(header + path)
+            dst.write(body)
+            if filename == 'TRAILER!!!':
+                break
+
 try:
-    if sys.argv[1] == 'plan':
+    if sys.argv[1] == 'slim':
+        slim(*sys.argv[2:])
+    elif sys.argv[1] == 'plan':
         plan(*sys.argv[2:])
     elif sys.argv[1] == 'extract':
         extract(*sys.argv[2:])
     else:
         raise ValueError('Unknown installer package operation.')
-except (ValueError, KeyError, OSError, tarfile.TarError) as error:
+except (ValueError, KeyError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
     print(str(error), file=sys.stderr)
     sys.exit(1)
 PY
 }
 
+verify_debian_release() {
+    local ring=/usr/share/keyrings/debian-archive-keyring.gpg
+    download "$DEBIAN_MIRROR/dists/$RELEASE/InRelease" "$WORK_DIR/debian-release"
+    # Older Debian and Ubuntu hosts may not have the trixie keys. Pin the
+    # official keyring package independently of the mirror's release metadata.
+    if [[ ! -r "$ring" ]] || ! gpgv --keyring "$ring" "$WORK_DIR/debian-release" 2>/dev/null; then
+        download "$DEBIAN_MIRROR/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb" "$WORK_DIR/keyring.deb"
+        check_hash "$WORK_DIR/keyring.deb" 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
+        dpkg-deb -x "$WORK_DIR/keyring.deb" "$WORK_DIR/keyring"
+        ring="$WORK_DIR/keyring/usr/share/keyrings/debian-archive-keyring.gpg"
+        gpgv --keyring "$ring" "$WORK_DIR/debian-release" 2>/dev/null || fail 'Invalid Debian archive signature.'
+    fi
+    grep -Fxq "Codename: $RELEASE" "$WORK_DIR/debian-release" || fail 'Incorrect Debian release.'
+    local digest
+    digest=$(awk 'length($1)==64 && $3=="main/installer-amd64/current/images/SHA256SUMS" {print $1}' "$WORK_DIR/debian-release")
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing signed installer manifest checksum.'
+    check_hash "$WORK_DIR/SHA256SUMS" "$digest"
+}
+
 prepare_debian_monitor_packages() {
-    local name filename digest
+    local name filename digest status='' driver='' dest
     write_debian_package_tool "$WORK_DIR/debian-packages.py"
-    download "$DEBIAN_MIRROR/dists/$RELEASE/Release" "$WORK_DIR/debian-release"
+    if [[ "$TARGET" == debian13-minimal ]]; then
+        status="$WORK_DIR/installed"
+        gzip -dc "$WORK_DIR/initrd.gz" | cpio --quiet -i --to-stdout 'var/lib/dpkg/status' './var/lib/dpkg/status' > "$status"
+        [[ -s "$status" ]] || fail 'Cannot inspect the Debian installer.'
+        if [[ "$LOW_MEMORY" == yes ]]; then driver=$DISK_DRIVER; fi
+    fi
     download "$DEBIAN_MIRROR/dists/$RELEASE/main/debian-installer/binary-amd64/Packages.gz" "$WORK_DIR/debian-packages.gz"
-    python3 "$WORK_DIR/debian-packages.py" plan "$WORK_DIR/debian-release" "$WORK_DIR/debian-packages.gz" "$WORK_DIR/debian-package-plan" ||
+    python3 "$WORK_DIR/debian-packages.py" plan "$WORK_DIR/debian-release" "$WORK_DIR/debian-packages.gz" "$WORK_DIR/debian-package-plan" "$status" "$driver" ||
         fail 'Cannot resolve verified Debian monitoring packages.'
     while IFS=$'\t' read -r name filename digest; do
         download "$DEBIAN_MIRROR/$filename" "$WORK_DIR/$name.udeb"
         check_hash "$WORK_DIR/$name.udeb" "$digest"
-        python3 "$WORK_DIR/debian-packages.py" extract "$WORK_DIR/$name.udeb" "$WORK_DIR/overlay" ||
+        dest="$WORK_DIR/overlay"
+        if [[ "$name" == *-modules-*-di ]]; then dest="$WORK_DIR/drivers"; fi
+        python3 "$WORK_DIR/debian-packages.py" extract "$WORK_DIR/$name.udeb" "$dest" ||
             fail 'Cannot extract a verified Debian monitoring package.'
     done < "$WORK_DIR/debian-package-plan"
+}
+
+prepare_low_memory_installer() {
+    local retriever=usr/lib/debian-installer/retriever/net-retriever overlay="$WORK_DIR/overlay"
+    mkdir -p "$WORK_DIR/original" "$overlay/${retriever%/*}" "$overlay/usr/lib/debian-installer-startup.d"
+    gzip -dc "$WORK_DIR/initrd.gz" | (cd "$WORK_DIR/original" && cpio --quiet -id --no-absolute-filenames \
+        'usr/lib/modules/*' "$retriever" usr/lib/debian-installer-startup.d/S15lowmem)
+    grep -Fq 'lowmem=+' "$WORK_DIR/original/usr/lib/debian-installer-startup.d/S15lowmem" ||
+        fail 'This installer does not support the low-memory boot profile.'
+    cp -a "$WORK_DIR/original/usr/lib/modules/." "$WORK_DIR/drivers/usr/lib/modules/"
+    python3 "$WORK_DIR/debian-packages.py" slim "$WORK_DIR" "$DISK_DRIVER" "$NIC_DRIVER" ||
+        fail 'Unable to prepare all required Debian installer drivers.'
+    # Keep Debian signature and index verification. Only lower the auto-load
+    # priority of unused packages after the official retriever has run.
+    cp "$WORK_DIR/original/$retriever" "$overlay/$retriever.real"
+    cat > "$overlay/$retriever" <<'SH'
+#!/bin/sh
+set -eu
+"$0.real" "$@"
+if [ "$1" = packages ]; then
+    awk '
+        /^Package: / { skip = ($2 ~ /^(pata|sata|scsi|jfs|xfs|pcmcia-storage|firewire-core)-modules-/ ||
+            $2 ~ /^(partman-(jfs|xfs|btrfs|iscsi|auto-raid|md|cros)|depthcharge-tools-installer|nano-udeb)$/) }
+        skip && /^Priority: standard$/ { $0="Priority: optional" }
+        { print }
+    ' "$2" > "$2.filtered"
+    mv "$2.filtered" "$2"
+fi
+SH
+    chmod 0755 "$overlay/$retriever" "$overlay/$retriever.real"
+    cat > "$overlay/usr/lib/debian-installer-startup.d/S16minimal" <<EOF
+#!/bin/sh
+set -e
+depmod -a
+modprobe $DISK_DRIVER
+modprobe $NIC_DRIVER
+udevadm settle --timeout=15
+EOF
+    chmod 0755 "$overlay/usr/lib/debian-installer-startup.d/S16minimal"
 }
 
 write_debian_monitoring() {
@@ -1254,6 +1513,56 @@ SH
     chmod 0700 "$directory/reinstall/configure-network.sh" "$directory/reinstall/finish-install.sh"
 }
 
+write_minimal_profile() {
+    local directory="$1" boot_partition
+    if [[ "$BOOT_MODE" == efi ]]; then
+        boot_partition="512 512 512 free \$primary{ } method{ efi } format{ } ."
+    else
+        boot_partition="2 2 2 free \$iflabel{ gpt } method{ biosgrub } ."
+    fi
+    cat >> "$directory/preseed.cfg" <<EOF
+d-i partman-auto/expert_recipe string minimal :: $boot_partition 2048 4096 -1 ext4 method{ format } format{ } use_filesystem{ } filesystem{ ext4 } mountpoint{ / } .
+d-i partman-basicfilesystems/no_swap boolean false
+d-i base-installer/kernel/image string $DEBIAN_KERNEL
+d-i pkgsel/run_tasksel boolean false
+d-i pkgsel/include string openssh-server ca-certificates sudo ifupdown isc-dhcp-client curl python3 cpio openssl locales systemd-timesyncd libpam-systemd apparmor xz-utils zstd
+EOF
+    # partman finishes after mounting /target and before debootstrap. Install
+    # these hooks only after the disk identity guard has selected one disk.
+    cat >> "$directory/reinstall/select-disk.sh" <<'SH'
+if ! awk '/^MemTotal:/ {ok=$2>=204800} END {exit !ok}' /proc/meminfo; then
+    stop 'insufficient installer memory. Disk was not partitioned.'
+fi
+mkdir -p /lib/partman/finish.d /usr/lib/finish-install.d
+cp /reinstall/enable-swap.sh /lib/partman/finish.d/85debiankit-swap
+cp /reinstall/disable-swap.sh /usr/lib/finish-install.d/94debiankit-swap
+SH
+    cat > "$directory/reinstall/enable-swap.sh" <<'SH'
+#!/bin/sh
+set -eu
+swap=/target/.debiankit-swap
+size=$((512 - $(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)))
+[ "$size" -gt 0 ] || exit 0
+awk '$2=="/target" && $3=="ext4" {ok=1} END {exit !ok}' /proc/mounts || exit 2
+if grep -q "^$swap " /proc/swaps; then exit 0; fi
+[ ! -e "$swap" ] && [ ! -L "$swap" ] || exit 2
+umask 077
+dd if=/dev/zero of="$swap" bs=1M count="$size" || exit 2
+mkswap "$swap" && swapon "$swap" && grep -q "^$swap " /proc/swaps || exit 2
+logger -t reinstall "Temporary swap active: $size MiB."
+SH
+    cat > "$directory/reinstall/disable-swap.sh" <<'SH'
+#!/bin/sh
+set -eu
+swap=/target/.debiankit-swap
+if grep -q "^$swap " /proc/swaps; then
+    swapoff "$swap" || exit 1
+    rm -f "$swap"
+    logger -t reinstall 'Temporary swap removed.'
+fi
+SH
+}
+
 write_debian_payload() {
     local directory="$1" key='' password_authentication=yes encoded_key=''
     install -d -m 0700 "$directory/reinstall"
@@ -1281,17 +1590,14 @@ d-i clock-setup/utc boolean true
 d-i time/zone string Etc/UTC
 d-i clock-setup/ntp boolean true
 d-i partman-auto/method string regular
-d-i partman-auto/choose_recipe select atomic
 d-i partman-lvm/device_remove_lvm boolean true
-d-i partman-md/device_remove_md boolean true
+d-i partman-md/device_remove_md boolean false
 d-i partman-lvm/confirm boolean true
 d-i partman-lvm/confirm_nooverwrite boolean true
 d-i partman-partitioning/confirm_write_new_label boolean true
 d-i partman/choose_partition select finish
 d-i partman/confirm boolean true
 d-i partman/confirm_nooverwrite boolean true
-tasksel tasksel/first multiselect standard, ssh-server
-d-i pkgsel/include string openssh-server ca-certificates sudo ifupdown isc-dhcp-client
 d-i pkgsel/upgrade select none
 popularity-contest popularity-contest/participate boolean false
 d-i grub-installer/only_debian boolean true
@@ -1300,6 +1606,15 @@ d-i finish-install/reboot_in_progress note
 d-i partman/early_command string /bin/sh /reinstall/select-disk.sh
 d-i preseed/late_command string /bin/sh /reinstall/finish-install.sh
 EOF
+    if [[ "$BOOT_MODE" == efi ]]; then
+        printf 'd-i partman-efi/non_efi_system boolean true\n' >> "$directory/preseed.cfg"
+    fi
+    if [[ "$BOOT_MODE" == efi || "$TARGET" == debian13-minimal ]]; then
+        cat >> "$directory/preseed.cfg" <<'EOF'
+d-i partman-partitioning/default_label string gpt
+d-i partman-partitioning/choose_label select gpt
+EOF
+    fi
     if [[ "$NETWORK_MODE" == static ]]; then
         cat >> "$directory/preseed.cfg" <<EOF
 d-i netcfg/disable_autoconfig boolean true
@@ -1310,30 +1625,59 @@ d-i netcfg/get_nameservers string ${DNS//,/ }
 d-i netcfg/confirm_static boolean true
 EOF
     elif [[ "$DNS_EXPLICIT" == yes ]]; then
-        printf 'd-i netcfg/get_nameservers string %s\n' "${DNS//,/ }" >> "$directory/preseed.cfg"
+        # netcfg only asks for nameservers if DHCP supplies none. Override the
+        # validated IPv4 list in udhcpc's handler on both bind and renewal.
+        cat >> "$directory/preseed.cfg" <<EOF
+d-i netcfg/get_nameservers string ${DNS//,/ }
+d-i preseed/early_command string sed -i '/^dns=/d;1a dns="${DNS//,/ }"' /etc/udhcpc/default.script
+EOF
     fi
     cat > "$directory/reinstall/select-disk.sh" <<EOF
 #!/bin/sh
 set -eu
 expected='$DISK_PTUUID'
 expected_bytes='$DISK_BYTES'
+EOF
+    cat >> "$directory/reinstall/select-disk.sh" <<'SH'
+stop() {
+    logger -t reinstall "STOPPED: $1"
+    echo "STOPPED: $1" >/dev/console
+    while :; do sleep 3600; done
+}
 matched=''
 count=0
-disks=\$(list-devices disk) || disks=''
-for disk in \$disks; do
-    id=\$(blkid -s PTUUID -o value "\$disk" 2>/dev/null || true)
-    sectors=\$(cat "/sys/class/block/\${disk##*/}/size" 2>/dev/null || true)
-    if [ "\$id" = "\$expected" ] && [ -n "\$sectors" ] && [ "\$((sectors * 512))" = "\$expected_bytes" ]; then matched="\$disk"; count=\$((count + 1)); fi
+disks=$(list-devices disk) || disks=''
+for disk in $disks; do
+    id=$(blkid -s PTUUID -o value "$disk" 2>/dev/null || true)
+    sectors=$(cat "/sys/class/block/${disk##*/}/size" 2>/dev/null || true)
+    if [ "$id" = "$expected" ] && [ -n "$sectors" ] && [ "$((sectors * 512))" = "$expected_bytes" ]; then matched="$disk"; count=$((count + 1)); fi
 done
-if [ "\$count" != 1 ]; then
-    logger -t reinstall 'STOPPED: target disk identity could not be verified. No disk was selected.'
-    echo 'STOPPED: target disk identity could not be verified. No disk was selected.' >/dev/console
-    while :; do sleep 3600; done
-fi
-logger -t reinstall "Target disk verified: \$matched. Partitioning and installation can proceed."
-debconf-set partman-auto/disk "\$matched"
-debconf-set grub-installer/bootdev "\$matched"
+[ "$count" = 1 ] || stop 'target disk identity could not be verified. No disk was selected.'
+# Check member signatures before partman assembles any arrays.
+sysdisk="/sys/class/block/${matched##*/}"
+for node in "$sysdisk" "$sysdisk"/*; do
+    [ "$node" = "$sysdisk" ] || [ -f "$node/partition" ] || continue
+    device="/dev/${node##*/}"
+    [ -b "$device" ] || stop 'missing disk or partition device.'
+    member=$(blkid -p -u raid -s TYPE -o value "$device") ||
+        [ "$?" = 2 ] || stop 'cannot check the system disk for RAID members.'
+    case "$member" in
+        *_raid_member) stop 'RAID member on the system disk. No disk was selected.' ;;
+    esac
+done
+logger -t reinstall "Target disk verified: $matched. Partitioning and installation can proceed."
+debconf-set partman-auto/disk "$matched"
+debconf-set grub-installer/bootdev "$matched"
+SH
+    if [[ "$TARGET" == debian13-minimal ]]; then
+        write_minimal_profile "$directory"
+    else
+        cat >> "$directory/preseed.cfg" <<'EOF'
+d-i partman-auto/choose_recipe select atomic
+tasksel tasksel/first multiselect standard, ssh-server
+d-i pkgsel/include string openssh-server ca-certificates sudo ifupdown isc-dhcp-client
 EOF
+    fi
     cat > "$directory/reinstall/postinstall.sh" <<EOF
 #!/bin/sh
 set -eu
@@ -1367,10 +1711,11 @@ EOF
 }
 
 prepare_debian() {
-    local base="${ISO_URL%/}" asset digest
+    local base="${ISO_URL%/}" asset digest initrd="$WORK_DIR/initrd.gz"
     [[ -n "$base" ]] || base="$DEBIAN_MIRROR/dists/$RELEASE/main/installer-amd64/current/images"
     progress_step 1 'Download and verify Debian installer files'
     download "$base/SHA256SUMS" "$WORK_DIR/SHA256SUMS"
+    verify_debian_release
     for asset in linux initrd.gz; do
         download "$base/netboot/debian-installer/amd64/$asset" "$WORK_DIR/$asset"
         digest=$(awk -v name="netboot/debian-installer/amd64/$asset" '$2==name || $2=="./"name {print $1}' "$WORK_DIR/SHA256SUMS")
@@ -1379,9 +1724,13 @@ prepare_debian() {
     done
     prepare_debian_monitor_packages
     progress_step 2 'Build installation configuration'
+    if [[ "$LOW_MEMORY" == yes ]]; then
+        prepare_low_memory_installer
+        initrd="$WORK_DIR/minimal.gz"
+    fi
     write_debian_payload "$WORK_DIR/overlay"
     cp "$WORK_DIR/linux" "$BOOT_DIR/linux"
-    pack_initrd "$WORK_DIR/initrd.gz" "$WORK_DIR/overlay" "$BOOT_DIR/initrd.gz"
+    pack_initrd "$initrd" "$WORK_DIR/overlay" "$BOOT_DIR/initrd.gz"
     chmod 0600 "$BOOT_DIR/linux"
 }
 
@@ -1914,6 +2263,9 @@ write_grub_entry() {
     [[ "$filesystem_uuid" =~ ^[a-zA-Z0-9-]+$ ]] || fail 'Invalid boot filesystem UUID.'
     if [[ "$INSTALLER" == debian ]]; then
         args='auto=true priority=critical preseed/file=/preseed.cfg'
+        if [[ "$TARGET" == debian13-minimal && "$LOW_MEMORY" == yes ]]; then
+            args+=' lowmem=+1 debian-installer/framebuffer=false'
+        fi
     else
         args="alpine_repo=$ALPINE_BASE/main modloop=$ALPINE_BASE/releases/x86_64/netboot/modloop-lts"
         args+=' apkovl=/standalone.apkovl.tar.gz modules=loop,squashfs,sd-mod,usb-storage init=/sbin/standalone-install'
@@ -1942,6 +2294,8 @@ GRUB_ENTRY
 EOF
     chmod 0700 "$GRUB_FRAGMENT"
     replace_grub_config || fail 'Failed to generate the reinstallation boot configuration.'
+    grep -Fqx "menuentry 'Install $LABEL' --id '$ENTRY_ID' {" "$GRUB_CONFIG" ||
+        fail 'GRUB did not include the installation entry.'
     "$GRUB_REBOOT" "$ENTRY_ID"
     "$GRUB_EDITENV" "$GRUB_ENV" list | grep -Fxq "next_entry=$ENTRY_ID" || fail 'Failed to set the one-shot boot entry.'
 }
@@ -1977,6 +2331,11 @@ replace_grub_config() {
 
 cleanup_failed_prepare() {
     local status=$? saved_fragment="$STATE_DIR/cleanup-fragment"
+    if [[ "$PREPARING" == yes && "$GRUB_STARTED" == no ]]; then
+        # Before confirmation we own only these two fresh directories.
+        rm -rf -- "$BOOT_DIR" "$STATE_DIR" || { printf 'Cleanup failed. Run reinstall reset.\n' >&2; exit 1; }
+        return "$status"
+    fi
     if [[ "$PREPARING" == yes && "$status" -ne 0 ]]; then
         printf '\nCleanup: removing the incomplete reinstallation boot entry and files.\n' >&2
         if ! clear_pending_reinstall; then
@@ -2018,11 +2377,18 @@ reset_installation() {
     if [[ "$DRY_RUN" == yes ]]; then printf 'Remove only the standalone-reinstall GRUB entry and its generated files.\n'; return; fi
     check_runtime
     acquire_reinstall_lock
-    [[ -f "$GRUB_FRAGMENT" || -d "$STATE_DIR" || -d "$BOOT_DIR" ]] || fail 'No pending installation prepared by this script was found.'
+    local answer path environment
+    for path in "$GRUB_FRAGMENT" "$STATE_DIR" "$BOOT_DIR"; do
+        [[ ! -L "$path" ]] || fail 'Unsafe symbolic link found in the installation state.'
+    done
+    environment=$("$GRUB_EDITENV" "$GRUB_ENV" list) || fail 'Cannot read the GRUB boot state.'
+    if [[ ! -f "$GRUB_FRAGMENT" && ! -d "$STATE_DIR" && ! -d "$BOOT_DIR" ]] &&
+       ! grep -Fxq "next_entry=$ENTRY_ID" <<< "$environment"; then
+        fail 'No pending installation prepared by this script was found.'
+    fi
     ui_section 'Cancel pending reinstallation'
     printf 'This removes the pending boot entry and installer files.\n\n'
-    local answer
-    read -r -p 'Type RESET to cancel the pending installation: ' answer
+    read -r -p 'Type RESET to cancel the pending installation: ' answer || answer=''
     [[ "$answer" == RESET ]] || { printf '\nPending reinstallation was kept.\n'; return; }
     clear_pending_reinstall || fail 'Cannot clear GRUB boot state. Installer files and backups were retained; resolve the error before rebooting.'
     install -d -m 0700 "$STATE_DIR"
@@ -2031,11 +2397,13 @@ reset_installation() {
         cp -p "$GRUB_FRAGMENT" "$saved_fragment" || fail 'Cannot back up the GRUB fragment. Installer files were retained.'
         rm -f "$GRUB_FRAGMENT" || fail 'Cannot remove the GRUB fragment. Installer files were retained.'
     fi
-    if ! replace_grub_config; then
-        if [[ -f "$saved_fragment" ]] && ! cp -p "$saved_fragment" "$GRUB_FRAGMENT"; then
-            printf 'The GRUB fragment backup remains at %s.\n' "$saved_fragment" >&2
+    if [[ -f "$saved_fragment" ]] || grep -Fq -- "--id '$ENTRY_ID'" "$GRUB_CONFIG"; then
+        if ! replace_grub_config; then
+            if [[ -f "$saved_fragment" ]] && ! cp -p "$saved_fragment" "$GRUB_FRAGMENT"; then
+                printf 'The GRUB fragment backup remains at %s.\n' "$saved_fragment" >&2
+            fi
+            fail 'GRUB regeneration failed. Generated files were retained so reset can be retried.'
         fi
-        fail 'GRUB regeneration failed. Generated files were retained so reset can be retried.'
     fi
     rm -rf -- "$BOOT_DIR" || fail 'Cannot remove installer files. State and backups were retained; retry reset.'
     rm -rf -- "$STATE_DIR" || fail 'Cannot remove reinstallation state; retry reset.'
@@ -2061,20 +2429,20 @@ main() {
     acquire_reinstall_lock
     choose_language || return 0
     detect_disk; detect_network
+    if [[ "$TARGET" == debian13-minimal ]]; then choose_minimal_kernel; fi
     local boot_environment
     boot_environment=$("$GRUB_EDITENV" "$GRUB_ENV" list) || fail 'Cannot read the GRUB boot state.'
-    if grep -q '^next_entry=' <<< "$boot_environment"; then
+    if grep -q '^next_entry=.' <<< "$boot_environment"; then
         fail 'Another one-shot boot is already pending; clear it before preparing this installation.'
     fi
-    [[ ! -e "$GRUB_FRAGMENT" && ! -e "$STATE_DIR" && ! -e "$BOOT_DIR" ]] || fail 'An installation state already exists; run reset before preparing again.'
+    local path
+    for path in "$GRUB_FRAGMENT" "$STATE_DIR" "$BOOT_DIR"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || fail 'An installation state already exists. Run reinstall reset before preparing again.'
+    done
     ui_section 'Reinstall OS - Review'
     show_configuration detected
-    printf '\nPreparation will update the boot configuration.\n'
-    printf 'Installation starts after a manual reboot.\n'
+    printf '\nBoot settings change only if you confirm the reboot.\n'
     printf '\nWARNING: Installation will erase ALL partitions and data on %s.\n\n' "$DISK"
-    local answer
-    read -r -p 'Type REINSTALL to prepare [Enter = cancel]: ' answer || { printf '\nCancelled. No reinstallation was prepared.\n'; return 0; }
-    [[ "$answer" == REINSTALL ]] || { printf '\nCancelled. No reinstallation was prepared.\n'; return 0; }
     ui_section 'Login password'
     ui_field 'Account:' "$(login_account)"
     read_password
@@ -2083,6 +2451,7 @@ main() {
     trap cleanup_failed_prepare EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    trap 'exit 129' HUP
     install -d -m 0700 "$STATE_DIR" "$BOOT_DIR" "$WORK_DIR"
     ui_section 'Preparing reinstallation'
     case "$INSTALLER" in
@@ -2090,9 +2459,6 @@ main() {
         windows) prepare_windows ;;
         *) fail 'Unsupported installer in OS_PRESETS.' ;;
     esac
-    progress_step 3 'Set one-shot boot entry'
-    write_grub_entry
-    PREPARING=no
     unset PASSWORD_HASH WINDOWS_PASSWORD
     show_ready
     offer_reboot

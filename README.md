@@ -83,21 +83,25 @@ Select `09. Install GOST` again to refresh the manager. Package replacement and 
 
 ## Reinstall OS
 
-Supported presets:
+Choose `00. Reinstall OS` → `01. Debian 13`, `02. Debian 13 Minimal` or `03. Windows 10 IoT Enterprise LTSC 2021`.
 
 ```bash
 sudo bash debiankit.sh reinstall debian13
+sudo bash debiankit.sh reinstall debian13-minimal
 sudo bash debiankit.sh reinstall windows10-iot-ltsc
-bash debiankit.sh reinstall --dry-run debian13
-sudo bash debiankit.sh reinstall reset
+bash debiankit.sh reinstall --dry-run debian13-minimal
 bash debiankit.sh reinstall --help
 ```
 
-- Debian 13 uses the official network installer.
+- Both Debian profiles use the official network installer. Minimal skips the standard utilities task and uses temporary swap only during installation.
+- Minimal targets 256 MiB RAM and a 4 GiB disk. Below 512 MiB usable RAM, supported cloud disk and network drivers are required.
 - Windows uses Windows 10 IoT Enterprise LTSC 2021 (x64) from NTriver by default.
 - Windows caches and verifies the full ISO in RAM before erasing the disk. Allow at least the ISO size plus 1.5 GiB of RAM and a 48 GiB system disk.
 - English is built in. Other languages require a custom URL.
 - The current hostname is preserved by default.
 - Reinstallation erases the entire system disk. Root and GRUB must be on the same disk. Back up important data first.
+- UEFI requires the system disk's EFI partition mounted at `/boot/efi`. Both Debian profiles stop if the system disk contains RAID members.
 - The installer can be monitored through VNC, SSH and the temporary web log.
-- Reinstallation requires x86_64 Linux with GRUB. Secure Boot, WSL and containers are unsupported.
+- Start from x86_64 Debian or Ubuntu with GRUB. Secure Boot, WSL and containers are unsupported.
+
+At the final reboot prompt, press Enter to cancel and remove staged files. Only `y` or `yes` schedules installation and reboots immediately. To clear interrupted preparation before a reboot, run `sudo bash debiankit.sh reinstall reset`.
