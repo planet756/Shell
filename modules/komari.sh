@@ -30,37 +30,111 @@ komari_as_user() {
 }
 
 komari_confirm() {
-    local reply
-    read -r -p "$1 [y/N]: " reply || return 1
+    local reply choices=y/N
+    if [[ ${3:-no} == yes ]]; then choices=Y/n; fi
+    read -r -p "$1 [$choices]: " reply || return 1
     case "${reply,,}" in
         y|yes) printf -v "$2" yes ;;
-        ''|n|no) printf -v "$2" no ;;
+        n|no) printf -v "$2" no ;;
+        '') printf -v "$2" '%s' "${3:-no}" ;;
         *) log ERROR 'Expected yes or no.'; return 1 ;;
     esac
 }
 
 komari_config() {
-    local line='' endpoint='' token=''
-    if [[ "$edit" == yes ]]; then
-        read -rs -p 'Paste arguments from -e onward (hidden, Enter for manual setup): ' line || return 1
-        printf '\n' >&2
-        if [[ -z "$line" || "$line" == http://* || "$line" == https://* ]]; then
-            endpoint=$line
-            [[ -n "$endpoint" ]] || read -r -p 'Server URL: ' endpoint || return 1
-            read -rs -p 'Agent token: ' token || return 1
-            printf '\n' >&2
-            read -r -p 'Agent options (Enter for defaults): ' line || return 1
-        fi
-    fi
-    printf '%s\0' "$line" "$endpoint" "$token" |
-        python3 -I - "$KOMARI_ETC" "$work" "$edit" 3<&0 <<'PY'
-import argparse, json, math, os, re, shlex, sys
+    python3 -I - "$KOMARI_ETC" "$work" "$edit" 3<&0 <<'PY'
+import argparse, json, math, os, re, select, shlex, signal, sys, termios, tty, unicodedata
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlsplit
 
 etc, work = map(Path,sys.argv[1:3])
 defaults = dict(dir="/usr/local/lib/komari",service_name="komari-agent",version="latest",ghproxy="")
 tag = r"(?:v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|Snapshot-\d+)"
+
+def sensitive_option(key):
+    return key == '-t' or (key.startswith('--') and
+                           key.endswith(('-token','-password','-secret','-api-key')))
+
+def masked(line):
+    # Use the parser's quoting rules even when a paste ends mid-quote.
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    result, start, hide = [], 0, False
+    while start < len(line):
+        try:
+            word = lexer.get_token()
+        except ValueError:
+            word = lexer.token
+        end = lexer.instream.tell()
+        raw = line[start:end]
+        start = end
+        if word is None:
+            result.append(raw)
+            break
+        key, sep, _ = word.partition('=')
+        sensitive = sensitive_option(key)
+        if hide:
+            replacement = '******'
+        elif sensitive and sep:
+            replacement = key + '=******'
+        elif word.startswith('-t') and len(word) > 2:
+            replacement = '-t******'
+        elif '://' in word and any(c in word for c in '@?#'):
+            replacement = '******'
+        else:
+            replacement = None
+        hide = sensitive and not sep
+        result.append(raw if replacement is None else raw.replace(raw.strip(),replacement))
+    return ''.join(result)
+
+def read_field(prompt, secret=False):
+    # fd 3 shares input with the following Bash prompts. Never read ahead.
+    if not os.isatty(3):
+        with os.fdopen(3,'rb',buffering=0,closefd=False) as stream:
+            data = stream.readline()
+            if not data.endswith(b'\n'): raise EOFError
+            return data.decode().strip()
+    saved = termios.tcgetattr(3)
+    show = sys.stderr.isatty()
+    data, shown = bytearray(), ''
+    try:
+        tty.setcbreak(3,termios.TCSANOW)
+        if show: print(prompt,end='',file=sys.stderr,flush=True)
+        while True:
+            char = os.read(3,1)
+            if char in (b'',b'\x04'): raise EOFError
+            done = char in (b'\r',b'\n')
+            if char in (b'\x7f',b'\b'):
+                data[:] = data.decode(errors='ignore')[:-1].encode()
+            elif char == b'\x15':
+                data.clear()
+            elif char == b'\t' or char >= b' ':
+                data.extend(char)
+            if not done and select.select([3],[],[],0)[0]: continue
+            line = data.decode(errors='replace')
+            if show:
+                visible = '******' if secret and line else masked(line)
+                visible = ''.join(c if c.isprintable() else ' ' for c in visible)
+                if visible != shown:
+                    if visible.startswith(shown):
+                        update = visible[len(shown):]
+                    else:
+                        update = '\r\033[K' + prompt + visible
+                    print(update,end='',file=sys.stderr,flush=True)
+                    shown = visible
+            if done: return data.decode().strip()
+    finally:
+        termios.tcsetattr(3,termios.TCSANOW,saved)
+        if show: print(file=sys.stderr)
+
+def cancel(*_):
+    raise SystemExit(130)
+
+for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT,signal.SIGTSTP):
+    signal.signal(sig,cancel)
+
 def validate(s):
     if s.keys()!=defaults.keys() or not all(isinstance(v,str) and v.isprintable() for v in s.values()):
         raise ValueError
@@ -98,8 +172,124 @@ class Options(argparse.ArgumentParser):
     def error(self, message):
         sys.exit('ERROR: Invalid Komari arguments.')
 
+labels = {
+    '--disable-web-ssh':'Remote Control', '--disable-auto-update':'Auto Update',
+    '--get-ip-addr-from-nic':'IP Source', '--gpu':'GPU Monitoring',
+    '--ignore-unsafe-cert':'TLS Verification', '--memory-include-cache':'Include Cache',
+    '--include-nics':'Include NICs', '--exclude-nics':'Exclude NICs',
+    '--include-mountpoint':'Mount Points', '--interval':'Interval',
+    '--month-rotate':'Traffic Reset Day', '--prefer-ip-version':'IP Version',
+    '--max-retries':'Max Retries', '--reconnect-interval':'Reconnect Interval',
+    '--info-report-interval':'Report Interval', '--cgroup-memory':'Cgroup Memory',
+    '--install-version':'Version', '--install-ghproxy':'GitHub Proxy',
+    '--install-dir':'Install Directory', '--install-service-name':'Service Name',
+}
+aliases = {'-i':'--interval','-u':'--ignore-unsafe-cert','-r':'--max-retries','-c':'--reconnect-interval'}
+
+def review_row(key,value):
+    name = aliases.get(key,key)
+    if value.lower() in ('true','false','1','0'):
+        enabled = value.lower() in ('true','1')
+        if name in ('--disable-web-ssh','--disable-auto-update','--ignore-unsafe-cert'):
+            value = 'Disabled' if enabled else 'Enabled'
+        elif name in ('--gpu','--memory-include-cache','--cgroup-memory'):
+            value = 'Enabled' if enabled else 'Disabled'
+        elif name == '--get-ip-addr-from-nic':
+            value = 'NIC' if enabled else 'Default'
+    if name in ('--interval','--reconnect-interval'):
+        value += 's'
+    elif name == '--info-report-interval':
+        value += ' min'
+    elif name == '--month-rotate' and value == '0':
+        value = 'Disabled'
+    elif name == '--prefer-ip-version' and value in ('4','6'):
+        value = 'IPv'+value
+    return labels.get(name,'Other'),value,key
+
+def show_review(conf,extra,settings,options):
+    def safe(key,value):
+        if not key.isprintable() or not value.isprintable(): raise ValueError
+        if sensitive_option(key) or ('://' in value and any(c in value for c in '@?#')):
+            return '******'
+        return value.replace(conf['token'],'******')
+
+    rows = []
+    for key in ('disable_web_ssh','disable_auto_update'):
+        if key in conf:
+            rows.append(review_row('--'+key.replace('_','-'),str(conf[key]).lower()))
+    # Keep repeated options and quoted values intact without changing agent.args.
+    i = 0
+    while i < len(extra):
+        key,sep,value = extra[i].partition('=')
+        i += 1
+        if not sep:
+            start = i
+            while i < len(extra) and not extra[i].startswith('-'):
+                i += 1
+            values = extra[start:i]
+            value = values[0] if len(values) == 1 else shlex.join(values) or 'true'
+        rows.append(review_row(key.replace(conf['token'],'******'),safe(key,value)))
+    for k,default in defaults.items():
+        if k in options or settings[k] != (default+'.service' if k=='service_name' else default):
+            key = '--install-'+k.replace('_','-')
+            rows.append(review_row(key,safe(key,settings[k])))
+
+    # stdout carries the settings file. fd 4 is the original display.
+    terminal = os.isatty(4)
+    color = terminal and os.getenv('TERM','dumb') != 'dumb' and not os.getenv('NO_COLOR')
+    def paint(text,code):
+        return f'\033[{code}m{text}\033[0m' if color else text
+
+    def cells(text):
+        return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+    def wrap(text,width):
+        start = used = 0
+        for i,c in enumerate(text):
+            size = cells(c)
+            if used+size > width:
+                yield text[start:i]
+                start,used = i,0
+            used += size
+        yield text[start:]
+
+    header = ('Setting','Value','Argument')
+    widths = [max(cells(x) for x in col) for col in zip(header,*rows)]
+    widths = [max(a,b) for a,b in zip(widths,(18,12,20))]
+    columns = min(sum(widths)+6,os.get_terminal_size(4).columns or 80) if terminal else sum(widths)+6
+    # Keep flag names together. On phone-sized terminals use a second line.
+    compact = columns < widths[0]+widths[2]+14
+    if compact:
+        first = min(widths[0],columns//2)
+        widths = [first,max(4,columns-4-first)]
+    else:
+        widths[1] = columns-widths[0]-widths[2]-6
+    print('\n'+paint('Komari Agent Configuration','1;36'))
+    print(paint('─'*columns,'90'))
+    for label,value in [('Server URL',safe('-e',conf['endpoint'])),('Token','******')]:
+        for line in wrap(value,max(8,columns-18)):
+            print('  '+paint(label.ljust(16),'37')+line)
+            label = ''
+    if not rows: return
+    print()
+    for row in [header,*rows]:
+        codes = ('1;36',)*3 if row == header else ('37','33' if row[1]=='Disabled' else '32','90')
+        for parts in zip_longest(*(wrap(text,w) for text,w in zip(row,widths)),fillvalue=''):
+            print('  '+'  '.join(paint(text,code)+' '*(w-cells(text)) if text else ' '*w
+                                for text,w,code in zip(parts,widths,codes)).rstrip())
+        if row == header:
+            print('  '+paint('─'*(columns-2),'90'))
+        elif compact:
+            for line in wrap(row[2],max(4,columns-4)):
+                print('    '+paint(line,'90'))
+
 def parse():
-    line, endpoint, token, _ = os.fdopen(3,'rb').read().decode().split('\0')
+    line = read_field('Paste arguments from -e onward (Enter for manual setup): ')
+    endpoint = token = ''
+    if not line or line.startswith(('http://','https://')):
+        endpoint = line or read_field('Server URL: ')
+        token = read_field('Agent token: ',secret=True)
+        line = read_field('Agent options (Enter for defaults): ')
     args = shlex.split(line)
     if not endpoint and args and args[0] in ('wget','curl'):
         args = args[args.index('|')+1:]
@@ -145,21 +335,25 @@ def parse():
     if extra and not extra[0].startswith('-'): raise ValueError
     (work/'agent.json').write_text(json.dumps(conf)+'\n')
     (work/'agent.args').write_text(''.join(a+'\n' for a in extra))
-    return overrides,conf
+    return overrides,conf,extra
 
 try:
     state = etc/'install.json'
     old = validate(json.loads(state.read_text())) if state.exists() else {}
     if sys.argv[3]=='yes':
-        options,conf = parse()
+        options,conf,extra = parse()
     else:
         options,conf = {},json.loads((etc/'agent.json').read_text())
+        extra = (etc/'agent.args').read_text().splitlines()
     settings = validate((old or defaults) | options)
     (work/'install.json').write_text(json.dumps(settings,indent=2)+'\n')
     for s in (old,settings):
         for k in ('dir','service_name','version','ghproxy'): print(s.get(k,''))
     for k in ('disable_auto_update','disable_web_ssh'):
         print('disabled' if conf.get(k) else 'enabled')
+    show_review(conf,extra,settings,options)
+except EOFError:
+    sys.exit(1)
 except (ValueError,TypeError,AttributeError,KeyError,IndexError,OSError):
     sys.exit('ERROR: Invalid Komari arguments or installation settings.')
 PY
@@ -422,7 +616,7 @@ komari_install() (
     trap finish_komari EXIT
     trap 'exit 130' INT TERM HUP
 
-    komari_config > "$work/settings" || return 1
+    komari_config 4>&1 > "$work/settings" || return 1
     mapfile -t settings < "$work/settings"
     old_base=${settings[0]}; old_unit=${settings[1]}; old_target=${settings[2]}
     base=${settings[4]}; unit=${settings[5]}; target=${settings[6]}; proxy=${settings[7]}
@@ -438,6 +632,10 @@ komari_install() (
             actual=${actual%% *}
         fi
     fi
+    printf '%s\n' "${settings[@]:10}"
+    printf '\n'
+    komari_confirm 'Continue?' proceed yes || return 1
+    if [[ "$proceed" != yes ]]; then printf 'Cancelled.\n'; return 0; fi
     if [[ "$unit" != "$old_unit" || "$base" != "$old_base" ]]; then
         komari_target "$base" "$unit" || { log ERROR 'Unsafe or occupied directory or service name.'; return 1; }
         if [[ -n "$old_unit" ]]; then
@@ -446,7 +644,6 @@ komari_install() (
             [[ "$proceed" == yes ]] || return 0
         fi
     fi
-    log INFO "Automatic updates: $updates | Remote control: $remote"
     if [[ "$edit" == yes && -f "$traffic" ]]; then komari_confirm 'Reset traffic statistics?' reset || return 1; fi
     if [[ "$replace" == yes || "$target" != "$old_target" || "$actual" != "$sha" ]]; then
         komari_fetch || return 1

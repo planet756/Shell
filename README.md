@@ -43,7 +43,7 @@ bash debiankit.sh --help
 
 ## Komari Agent
 
-Select `06` or run `sudo bash debiankit.sh debian komari`. Paste the panel arguments from `-e` onward, or press Enter for manual setup. No `wget` prefix is needed.
+Select `06` or run `sudo bash debiankit.sh debian komari`. Paste the panel arguments from `-e` onward, or press Enter for manual setup. The token appears as `******`. Review the panel URL and each parsed option, then press Enter to continue or type `n` to cancel.
 
 DebianKit installs the latest release by default and remembers `--install-version`, `--install-ghproxy`, `--install-dir` and `--install-service-name`. Monitoring flags go directly to the Agent. Use `--disable-auto-update` and `--disable-web-ssh` to turn off updates and remote control.
 
