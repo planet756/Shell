@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.6.7'
+readonly DEBIANKIT_VERSION='1.6.8'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -44,7 +44,7 @@ prepare_project() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     mkdir -p "$directory/lib" "$directory/modules" || return 1
-    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh modules/gost.sh; do
+    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh modules/gost.sh modules/komari.sh; do
         if ! curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 \
             --max-time 120 --retry 2 "$DEBIANKIT_BASE_URL/$asset" -o "$directory/$asset"; then
             entry_error 'Failed to download project files; no project module was executed.'
@@ -107,6 +107,7 @@ Reinstall presets: debian13, windows10-iot-ltsc
 Run bash debiankit.sh reinstall --help for reinstallation options.
 Menu option 00 opens Reinstall OS: choose a system, cancel pending installation,
 or return to the main menu.
+Menu option 06 installs Komari as a system service running as komari (UID/GID 5774).
 Menu option 09 installs GOST and the standalone /usr/local/sbin/gost.sh manager.
 Use gost.sh afterward for service management; DebianKit does not manage GOST services.
 EOF

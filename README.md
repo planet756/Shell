@@ -41,6 +41,19 @@ sudo bash debiankit.sh debian go
 bash debiankit.sh --help
 ```
 
+## Komari Agent
+
+Select `06` or run `sudo bash debiankit.sh debian komari`. Paste the panel arguments from `-e` onward, or press Enter for manual setup. No `wget` prefix is needed.
+
+DebianKit installs the latest release by default and remembers `--install-version`, `--install-ghproxy`, `--install-dir` and `--install-service-name`. Monitoring flags go directly to the Agent. Use `--disable-auto-update` and `--disable-web-ssh` to turn off updates and remote control.
+
+One systemd service runs as `komari` (UID/GID `5774`) with `CAP_NET_RAW` for ICMP when available. To edit settings, decline binary replacement. Failed connection checks roll back the changes.
+
+```bash
+systemctl status komari-agent
+sudo journalctl -u komari-agent -f
+```
+
 ## GOST SOCKS5
 
 Menu option `09. Install GOST` installs the verified official GOST package, creates an empty `/etc/gost/gost.yml` on first install, and installs the standalone manager `/usr/local/sbin/gost.sh`.
