@@ -5,7 +5,7 @@
 # Author: Planet
 # sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/planet756/Shell/main/debiankit.sh)"
 
-readonly DEBIANKIT_VERSION='1.7.3'
+readonly DEBIANKIT_VERSION='1.7.4'
 DEBIANKIT_ROOT=''
 DEBIANKIT_DOWNLOAD_DIR=''
 DEBIANKIT_COMMON_LOADED=no
@@ -44,7 +44,7 @@ prepare_project() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     mkdir -p "$directory/lib" "$directory/modules" || return 1
-    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh modules/gost.sh modules/komari.sh; do
+    for asset in lib/common.sh modules/debian.sh modules/reinstall.sh modules/gost.sh modules/komari.sh modules/docker.sh; do
         if ! curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 \
             --max-time 120 --retry 2 "$DEBIANKIT_BASE_URL/$asset" -o "$directory/$asset"; then
             entry_error 'Failed to download project files; no project module was executed.'
