@@ -1353,6 +1353,29 @@ install_telegraf() {
     return 1
 }
 
+# Fixed service IDs must be exclusive in both the user and group databases.
+service_identity() (
+    set -o pipefail
+    local name=$1 number=$2 home=$3 action=$4 user group uid gid
+    user=$(getent passwd "$name") || [[ $? == 2 ]] || return 1
+    group=$(getent group "$name") || [[ $? == 2 ]] || return 1
+    uid=$(getent passwd "$number") || [[ $? == 2 ]] || return 1
+    gid=$(getent group "$number") || [[ $? == 2 ]] || return 1
+    [[ "$user" == "$uid" && "$group" == "$gid" ]] || return 1
+    getent passwd | awk -F: -v name="$name" -v id="$number" '$1!=name && ($3==id || $4==id) {exit 1}' || return 1
+    getent group | awk -F: -v name="$name" -v id="$number" '$1!=name && $3==id {exit 1}' || return 1
+    [[ -z "$group" || "$group" =~ ^$name:[^:]*:$number:($name)?$ ]] || return 1
+    if [[ -n "$user" ]]; then
+        [[ -n "$group" && "$user" =~ ^$name:[^:]*:$number:$number:[^:]*:[^:]*:(/usr/sbin/nologin|/sbin/nologin|/bin/false)$ &&
+           "$(id -G "$name")" == "$number" ]]
+    elif [[ "$action" == create ]]; then
+        [[ -n "$group" ]] || groupadd --gid "$number" "$name" || return 1
+        useradd --uid "$number" --gid "$number" --no-user-group --no-create-home \
+            --home-dir "$home" --shell /usr/sbin/nologin "$name" &&
+            [[ "$(id -u "$name")" == "$number" ]] && service_identity "$name" "$number" "$home" check
+    fi
+)
+
 install_komari_agent() (
     # shellcheck source=modules/komari.sh
     source "$DEBIAN_MODULE_DIR/komari.sh" || return 1
@@ -1360,144 +1383,120 @@ install_komari_agent() (
 )
 
 install_gost_socks5() (
-    local version installed_version package resume=no service_choice
-    local temp_dir manager_source manager_target package_was_installed config_file manager_changed=no package_changed=no package_choice ports command_name
-
-    if [[ "$(id -u)" -ne 0 ]]; then
-        log ERROR 'Root privileges are required.'
-        return 1
-    fi
-    command -v systemctl >/dev/null 2>&1 || {
-        log ERROR 'systemd is required for GOST SOCKS5.'
-        return 1
-    }
-    manager_source="$DEBIAN_MODULE_DIR/gost.sh"
-    manager_target=${DEBIANKIT_GOST_MANAGER_PATH:-/usr/local/sbin/gost.sh}
-    config_file=${DEBIANKIT_GOST_CONFIG_FILE:-/etc/gost/gost.yml}
-    install_gost_manager() {
-        [[ -f "$manager_source" ]] || {
-            log ERROR 'gost.sh is missing from the project.'
-            return 1
-        }
-        if [[ -L "$manager_target" ]]; then
-            log ERROR "GOST manager target must not be a symlink: $manager_target"
-            return 1
-        fi
-        if [[ -f "$manager_target" ]] && cmp -s "$manager_source" "$manager_target"; then
-            return 0
-        fi
-        install -D -m 0755 "$manager_source" "$manager_target" || {
-            log ERROR "Failed to install the GOST management command at $manager_target."
-            return 1
-        }
-        manager_changed=yes
-    }
-    [[ -f "$manager_source" && ! -L "$manager_source" ]] || {
-        log ERROR 'The standalone GOST manager is missing.'
-        return 1
-    }
-    local GOST_CONFIG_FILE="$config_file"
+    local manager_source="$DEBIAN_MODULE_DIR/gost.sh" state package work version installed_version=''
+    local reply ports
+    local -a missing=()
+    [[ -f "$manager_source" && ! -L "$manager_source" ]] || { log ERROR 'GOST manager is missing.'; return 1; }
     # shellcheck source=modules/gost.sh
     source "$manager_source" || return 1
-    acquire_manager_lock || return 1
-    ensure_gost_config || return 1
-    # Keep this action small on 256 MiB machines. It only installs or updates
-    # the GOST package and manager. SOCKS5 configuration belongs to gost.sh.
-    local -a missing_packages=()
-    for package in ca-certificates curl python3-yaml iproute2 util-linux; do
+    require_root && acquire_manager_lock || return 1
+    state=$(gost_installation) || return 1
+    service_identity gost "$GOST_ID" /nonexistent check || {
+        log ERROR "Check the dedicated gost account and UID/GID $GOST_ID. No accounts were changed."
+        return 1
+    }
+    [[ -d "${GOST_BIN%/*}" ]] || install -d -m 0755 "${GOST_BIN%/*}" || return 1
+    [[ -d "${GOST_MANAGER%/*}" ]] || install -d -m 0755 "${GOST_MANAGER%/*}" || return 1
+    work=$(mktemp -d "${GOST_BIN%/*}/.gost.install.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    install -m 0755 "$manager_source" "$work/gost.sh" || return 1
+
+    # Publish the local manager independently of package, release and node checks.
+    if [[ "$state" == installed ]]; then
+        if cmp -s "$work/gost.sh" "$GOST_MANAGER" &&
+           [[ "$(stat -c '%a:%u:%g' "$work/gost.sh")" == "$(stat -c '%a:%u:%g' "$GOST_MANAGER")" ]]; then
+            log INFO 'GOST manager script is already current.'
+        else
+            apply_staged_files true "$work/gost.sh" "$GOST_MANAGER" || return 1
+            log SUCCESS "Updated $GOST_MANAGER."
+        fi
+    fi
+    for package in ca-certificates curl python3 iproute2 util-linux; do
         if ! dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
-            missing_packages+=("$package")
+            missing+=("$package")
         fi
     done
-    if [[ ${#missing_packages[@]} -gt 0 ]]; then
-        command -v apt-get >/dev/null 2>&1 || { log ERROR 'apt-get is required to install GOST dependencies.'; return 1; }
-        log INFO "Installing GOST dependencies: ${missing_packages[*]}"
-        apt-get -o APT::Update::Error-Mode=any update > /dev/null 2>&1 || {
-            log ERROR 'Failed to update package lists for GOST.'
-            return 1
-        }
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            "${missing_packages[@]}" > /dev/null 2>&1 || {
-            log ERROR 'Failed to install GOST dependencies.'
-            return 1
-        }
+    if (( ${#missing[@]} )); then
+        refresh_debian_package_lists 'GOST dependencies are required.' &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}" || return 1
     fi
     require_tools || return 1
-    for command_name in curl dpkg-deb sha256sum dpkg dpkg-query systemctl; do
-        command -v "$command_name" >/dev/null 2>&1 || {
-            log ERROR "Required command is missing: $command_name"
-            return 1
-        }
-    done
+    umask 077
+    log INFO 'Checking the latest stable GOST release...'
+    if ! version=$(gost_latest "$work"); then
+        if [[ "$state" == installed ]]; then
+            log WARN 'Could not check the latest release. GOST binary and service left unchanged.'
+            return 0
+        fi
+        return 1
+    fi
 
-    temp_dir=$(mktemp -d) || { log ERROR 'Failed to create a temporary directory.'; return 1; }
-    trap 'rm -rf -- "$temp_dir"' EXIT
-    package_was_installed=no
-    if dpkg-query -W -f='${db:Status-Status}' gost 2>/dev/null | grep -qx installed; then
-        package_was_installed=yes
-    fi
-    log INFO 'Resolving the latest stable GOST release from the official GitHub release API...'
-    curl -4 -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 \
-        https://api.github.com/repos/go-gost/gost/releases/latest -o "$temp_dir/release.json" || {
-        log ERROR 'Failed to resolve the latest GOST release.'
-        return 1
-    }
-    version=$(sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' \
-        "$temp_dir/release.json" | head -n1)
-    [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-        log ERROR 'GOST returned an unexpected release tag.'
-        return 1
-    }
-    installed_version=$(gost_binary_version) || installed_version=''
-    if [[ "$package_was_installed" == yes || -n "$installed_version" ]]; then
-        if [[ -n "$installed_version" && "$installed_version" != "${version#v}" ]]; then
-            read -r -p "Installed GOST $installed_version; latest is ${version#v}. Update the package? [y/N]: " package_choice || return 1
-        elif [[ -n "$installed_version" ]]; then
-            read -r -p "GOST $installed_version is already installed. Reinstall the package? [y/N]: " package_choice || return 1
+    if [[ "$state" == new ]]; then
+        download_gost_binary "$work" "$version" || return 1
+        service_identity gost "$GOST_ID" /nonexistent create || return 1
+        install -d -m 0700 "${GOST_CONFIG_FILE%/*}" || return 1
+        printf 'services: []\n' > "$work/gost.yml" || return 1
+        # systemd opens the root-only file before dropping privileges. GOST reads it once on stdin.
+        cat > "$work/unit" <<UNIT || return 1
+# Managed by DebianKit (GOST binary)
+[Unit]
+Description=GOST SOCKS5
+After=network.target
+
+[Service]
+Type=exec
+User=gost
+Group=gost
+StandardInput=file:$GOST_CONFIG_FILE
+ExecStart=$GOST_BIN -C -
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        chmod 0644 "$work/unit" || return 1
+        verify_gost_install() {
+            systemctl daemon-reload &&
+                [[ "$(gost_installation)" == installed ]] &&
+                gost_config validate >/dev/null
+        }
+        if ! apply_staged_files verify_gost_install "$work/gost" "$GOST_BIN" "$work/gost.yml" "$GOST_CONFIG_FILE" \
+                "$work/gost.sh" "$GOST_MANAGER" "$work/unit" "$GOST_UNIT"; then
+            systemctl daemon-reload || :
+            log ERROR 'GOST installation failed.'
+            return 1
+        fi
+        log SUCCESS "Installed GOST $version and $GOST_MANAGER."
+    else
+        installed_version=$(gost_binary_version) || installed_version=''
+        if [[ -z "$installed_version" ]]; then
+            read -r -p "GOST binary missing or unreadable. Repair with $version? [y/N]: " reply || reply=''
+        elif [[ "$installed_version" == "$version" ]]; then
+            read -r -p "GOST $version is installed. Reinstall the binary? [y/N]: " reply || reply=''
         else
-            read -r -p "GOST is already installed, but its version could not be detected. Reinstall the package? [y/N]: " package_choice || return 1
+            read -r -p "Installed GOST $installed_version, latest $version. Replace the binary? [y/N]: " reply || reply=''
         fi
-        case "${package_choice,,}" in
-            y|yes) package_changed=yes ;;
-            *) log INFO 'GOST package update skipped by the user.' ;;
+        case "${reply,,}" in
+            y|yes)
+                replace_gost_binary "$work" "$version" "$installed_version" ask || return 1
+                log SUCCESS "Installed GOST $version."
+                ;;
+            *)
+                log INFO 'GOST binary was left unchanged.'
+                if [[ -z "$installed_version" ]]; then return 0; fi
+                if ! systemctl is-active --quiet "$GOST_SERVICE"; then
+                    ports=$(gost_config ports) || {
+                        log WARN 'Could not read the current configuration. Service left unchanged.'
+                        return 0
+                    }
+                    if [[ -n "$ports" ]]; then apply_gost_change resume '' "$ports" "$ports" ask || return 1; fi
+                fi
+                ;;
         esac
-    else
-        package_changed=yes
-    fi
-    ports=$(gost_config ports) || return 1
-    if [[ -n "$ports" ]] && ! systemctl is-active --quiet gost; then
-        read -r -p 'Existing SOCKS5 nodes are stopped. Start GOST and enable it at boot? [y/N]: ' service_choice ||
-            service_choice=''
-        case "${service_choice,,}" in
-            y|yes) resume=yes ;;
-            *) log INFO 'Leaving GOST stopped.' ;;
-        esac
-    fi
-    if [[ "$package_changed" == yes ]]; then
-        apply_gost_change package "${version#v}" "$ports" "$ports" "$resume" || return 1
-    elif [[ "$resume" == yes ]]; then
-        apply_gost_change resume '' "$ports" "$ports" || return 1
-    else
-        secure_service_config || return 1
-        if [[ -z "$ports" ]]; then
-            gost_restart '' || return 1
-        elif systemctl is-active --quiet gost; then
-            gost_set_enabled yes || return 1
-        fi
-    fi
-    if [[ "$resume" == yes ]]; then
-        log SUCCESS 'GOST is running and enabled at boot.'
-    fi
-    install_gost_manager || return 1
-    if [[ "$manager_changed" == yes ]]; then
-        log SUCCESS "Updated GOST manager script at $manager_target."
-    else
-        log INFO "GOST manager script is already current at $manager_target."
-    fi
-    if [[ "$package_changed" == yes ]]; then
-        log SUCCESS 'GOST package is installed or updated.'
-    else
-        log INFO 'GOST package was left unchanged.'
     fi
     log INFO 'Configure SOCKS5 with: sudo gost.sh add'
 )

@@ -56,7 +56,9 @@ sudo journalctl -u komari-agent -f
 
 ## GOST SOCKS5
 
-Menu option `09. Install GOST` installs the verified official GOST package, creates an empty `/etc/gost/gost.yml` on first install, and installs the standalone manager `/usr/local/sbin/gost.sh`.
+Menu option `09. Install GOST` verifies the official Linux binary (amd64 or arm64) and installs it at `/usr/local/bin/gost`. It creates an empty configuration and installs `/usr/local/sbin/gost.sh`. Existing installations from other sources are left untouched.
+
+The systemd service runs as `gost` (UID/GID `5775`). It reads `/etc/gost/gost.yml` through standard input so the file stays private to root (`0600`).
 
 After installation, use `gost.sh` directly:
 
@@ -71,15 +73,13 @@ gost.sh status
 gost.sh update
 ```
 
-`gost.sh add` first asks for a server address if none is saved. Enter a domain or IP, or press Enter to detect the public IPv4 address. Later nodes reuse `/etc/gost/server.conf`. Change it with `gost.sh server`.
+`gost.sh add` asks for a public domain or IP on first use. Press Enter to detect the public IPv4 address. The address is saved as a comment in `gost.yml` for future node links. Change it with `gost.sh server`.
 
-Leave the username or password blank to generate it. UDP is off by default. After a successful add, the manager displays the SOCKS5 link.
+Leave the username or password blank to generate it. UDP is off by default. Passwords and new SOCKS5 links are shown only in an interactive terminal.
 
-Adding the first node starts GOST and enables it at boot. Removing the last node stops and disables GOST, keeping the server address. Credentials and node links are shown only in an interactive terminal.
+Adding the first node starts GOST and enables it at boot. Removing the last stops and disables GOST, keeping the server address. Other edits and binary updates preserve the running and boot settings. `gost.sh restart` leaves the boot setting unchanged.
 
-`gost.sh update` updates GOST. Both update paths verify a rollback package before replacing an installed version.
-
-Select `09. Install GOST` again to refresh the manager. Package replacement and starting stopped nodes are separate choices. Both default to No.
+Select `09` again to refresh the manager before checking GitHub. Replacing the binary and starting stopped nodes are separate choices, both defaulting to No. `gost.sh update` installs a newer binary or repairs a missing or unreadable one. Both paths verify SHA-256 and roll back failed updates.
 
 ## Reinstall OS
 

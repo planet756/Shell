@@ -3,27 +3,9 @@
 readonly KOMARI_ID=5774 KOMARI_ETC=/etc/komari KOMARI_DATA=/var/lib/komari
 readonly KOMARI_UNITS=/etc/systemd/system
 
-komari_identity() (
-    set -o pipefail
-    local user group uid gid
-    user=$(getent passwd komari) || [[ $? == 2 ]] || return 1
-    group=$(getent group komari) || [[ $? == 2 ]] || return 1
-    uid=$(getent passwd "$KOMARI_ID") || [[ $? == 2 ]] || return 1
-    gid=$(getent group "$KOMARI_ID") || [[ $? == 2 ]] || return 1
-    [[ "$user" == "$uid" && "$group" == "$gid" ]] || return 1
-    getent passwd | awk -F: -v id="$KOMARI_ID" '$1!="komari" && ($3==id || $4==id) {exit 1}' || return 1
-    getent group | awk -F: -v id="$KOMARI_ID" '$1!="komari" && $3==id {exit 1}' || return 1
-    [[ -z "$group" || "$group" =~ ^komari:[^:]*:$KOMARI_ID:(komari)?$ ]] || return 1
-    if [[ -n "$user" ]]; then
-        [[ -n "$group" && "$user" =~ ^komari:[^:]*:$KOMARI_ID:$KOMARI_ID:[^:]*:[^:]*:(/usr/sbin/nologin|/sbin/nologin|/bin/false)$ &&
-           "$(id -G komari)" == "$KOMARI_ID" ]]
-    elif [[ "$1" == create ]]; then
-        [[ -n "$group" ]] || groupadd --gid "$KOMARI_ID" komari || return 1
-        useradd --uid "$KOMARI_ID" --gid "$KOMARI_ID" --no-user-group --no-create-home \
-            --home-dir "$KOMARI_DATA" --shell /usr/sbin/nologin komari &&
-            [[ "$(id -u komari)" == "$KOMARI_ID" ]] && komari_identity check
-    fi
-)
+komari_identity() {
+    service_identity komari "$KOMARI_ID" "$KOMARI_DATA" "$1"
+}
 
 komari_as_user() {
     runuser -u komari -- env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$KOMARI_DATA" "$@"
