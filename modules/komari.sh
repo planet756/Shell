@@ -536,9 +536,9 @@ komari_target() {
 komari_start() {
     systemctl reset-failed "$unit" 2>/dev/null || :
     systemctl daemon-reload && systemctl start "$unit" && komari_ready &&
-        systemctl enable "$unit" >/dev/null && systemctl is-enabled --quiet "$unit" && return 0
+        systemctl --quiet enable "$unit" && systemctl is-enabled --quiet "$unit" && return 0
     systemctl stop "$unit" || :
-    systemctl disable "$unit" >/dev/null 2>&1 || :
+    systemctl --quiet disable "$unit" || :
     return 1
 }
 
@@ -558,7 +558,7 @@ komari_rollback() {
         fi
     fi
     systemctl daemon-reload || failed=yes
-    if [[ "$enabled" == yes ]]; then systemctl enable "$old_unit" >/dev/null || failed=yes; fi
+    if [[ "$enabled" == yes ]]; then systemctl --quiet enable "$old_unit" || failed=yes; fi
     if [[ "$active" == yes ]]; then
         systemctl reset-failed "$old_unit" 2>/dev/null || :
         systemctl start "$old_unit" && systemctl is-active --quiet "$old_unit" || return 1
@@ -672,7 +672,7 @@ komari_install() (
     fi
     rollback=yes
     if [[ "$active" == yes ]]; then systemctl stop "$old_unit" || return 1; fi
-    if [[ "$enabled" == yes && "$old_unit" != "$unit" ]]; then systemctl disable "$old_unit" || return 1; fi
+    if [[ "$enabled" == yes && "$old_unit" != "$unit" ]]; then systemctl --quiet disable "$old_unit" || return 1; fi
     if [[ -f "$traffic" ]]; then komari_as_user cat "$traffic" > "$work/traffic" || return 1; fi
     saved=yes
     if [[ "$reset" == yes ]]; then komari_as_user rm -f "$traffic" || return 1; fi
